@@ -919,10 +919,63 @@ interface DatabaseDao {
     )
     suspend fun getAllPlaylistPairSongByPosition(playlistId: Long): List<PairSongLocalPlaylist>
 
-    @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position ASC",
-    )
+    @Query("SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position ASC")
     fun playlistPairsFlow(playlistId: Long): Flow<List<PairSongLocalPlaylist>>
+
+    @Query("SELECT browseId FROM album WHERE liked = 1 ORDER BY browseId")
+    fun likedAlbumIdsFlow(): Flow<List<String>>
+
+    @Query("SELECT channelId FROM artist WHERE followed = 1 ORDER BY channelId")
+    fun followedArtistIdsFlow(): Flow<List<String>>
+
+    @Query("SELECT id FROM playlist WHERE liked = 1 ORDER BY id")
+    fun likedPlaylistIdsFlow(): Flow<List<String>>
+
+    @Query("SELECT * FROM local_playlist WHERE youtubePlaylistId IS NULL ORDER BY id")
+    fun localPlaylistsSyncFlow(): Flow<List<LocalPlaylistEntity>>
+
+    @Query(
+        "SELECT p.* FROM pair_song_local_playlist p " +
+            "INNER JOIN local_playlist lp ON lp.id = p.playlistId " +
+            "WHERE lp.youtubePlaylistId IS NULL ORDER BY p.playlistId, p.position, p.id",
+    )
+    fun localPlaylistPairsSyncFlow(): Flow<List<PairSongLocalPlaylist>>
+
+    @Query("SELECT * FROM album WHERE liked = 1 ORDER BY favoriteAt DESC")
+    suspend fun getAllLikedAlbums(): List<AlbumEntity>
+
+    @Query("SELECT * FROM artist WHERE followed = 1 ORDER BY followedAt DESC")
+    suspend fun getAllFollowedArtists(): List<ArtistEntity>
+
+    @Query("SELECT * FROM playlist WHERE liked = 1 ORDER BY favoriteAt DESC")
+    suspend fun getAllLikedPlaylists(): List<PlaylistEntity>
+
+    @Query("SELECT * FROM local_playlist WHERE youtubePlaylistId IS NULL ORDER BY id")
+    suspend fun getAllUnsyncedLocalPlaylists(): List<LocalPlaylistEntity>
+
+    @Query("DELETE FROM pair_song_local_playlist WHERE playlistId = :playlistId")
+    suspend fun deleteAllPairsForLocalPlaylist(playlistId: Long)
+
+    @Transaction
+    suspend fun replaceLocalPlaylistTracks(
+        playlistId: Long,
+        title: String,
+        videoIds: List<String>,
+    ) {
+        updateLocalPlaylistTitle(title = title, id = playlistId)
+        deleteAllPairsForLocalPlaylist(playlistId)
+        val addedAt = now()
+        videoIds.forEachIndexed { index, videoId ->
+            insertPairSongLocalPlaylist(
+                PairSongLocalPlaylist(
+                    playlistId = playlistId,
+                    songId = videoId,
+                    position = index,
+                    inPlaylist = addedAt,
+                ),
+            )
+        }
+    }
 
     @Query(
         "UPDATE pair_song_local_playlist SET position = position + 1 WHERE playlistId = :playlistId AND position >= :from AND position < :to",

@@ -82,6 +82,10 @@ data class LinkedDevice(
     val sharing: Boolean? = null,
     /** This device's own answer, from what it last said while online; null when unknown. */
     val sharedBack: Boolean? = null,
+    /** Shares saved albums, artists, playlists, and local playlists with this phone. */
+    val sharingLibrary: Boolean? = null,
+    /** This device's own library-sync answer, from what it last said while online; null when unknown. */
+    val sharedLibraryBack: Boolean? = null,
 )
 
 enum class LinkConnection { Off, Connecting, Connected, Unsupported }

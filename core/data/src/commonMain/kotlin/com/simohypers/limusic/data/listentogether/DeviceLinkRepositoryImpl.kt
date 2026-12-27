@@ -94,12 +94,29 @@ internal class DeviceLinkRepositoryImpl(
             session.state,
             handler.controlState.map { it.isPlaying }.distinctUntilChanged(),
             bridge.handingOver,
-            combine(sync.shares, sync.theirShares, ::Pair),
-        ) { s, state, playingHere, handingOver, (mine, theirs) ->
+            combine(
+                combine(sync.shares, sync.theirShares, ::Pair),
+                combine(sync.libraryShares, sync.theirLibraryShares, ::Pair),
+                ::Pair,
+            ),
+        ) { s, state, playingHere, handingOver, pair ->
+            val (mine, theirs) = pair.first
+            val (libMine, libTheirs) = pair.second
             state
                 .toDomain(paired = s != null)
-                .let { it.copy(devices = it.devices.map { d -> d.copy(sharing = mine[d.id], sharedBack = theirs[d.id]) }) }
-                .let { it.copy(controlling = it.isRemoteFor(playingHere || handingOver), selfName = selfName) }
+                .let {
+                    it.copy(
+                        devices =
+                            it.devices.map { d ->
+                                d.copy(
+                                    sharing = mine[d.id],
+                                    sharedBack = theirs[d.id],
+                                    sharingLibrary = libMine[d.id],
+                                    sharedLibraryBack = libTheirs[d.id],
+                                )
+                            },
+                    )
+                }.let { it.copy(controlling = it.isRemoteFor(playingHere || handingOver), selfName = selfName) }
         }.stateIn(scope, SharingStarted.Eagerly, DeviceLink())
 
     override val sharePrompt: StateFlow<LinkedDevice?> =
@@ -110,6 +127,11 @@ internal class DeviceLinkRepositoryImpl(
         deviceId: String,
         on: Boolean,
     ) = sync.setSharing(deviceId, on)
+
+    override fun setLibrarySharing(
+        deviceId: String,
+        on: Boolean,
+    ) = sync.setLibrarySharing(deviceId, on)
 
     override val matchTheme: StateFlow<Boolean> = sync.matchTheme
 

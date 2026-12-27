@@ -48,4 +48,9 @@ class DeviceLinkViewModel(
         deviceId: String,
         on: Boolean,
     ) = repository.setSharing(deviceId, on)
+
+    fun setLibrarySharing(
+        deviceId: String,
+        on: Boolean,
+    ) = repository.setLibrarySharing(deviceId, on)
 }

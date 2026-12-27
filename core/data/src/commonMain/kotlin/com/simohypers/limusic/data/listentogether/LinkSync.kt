@@ -1,7 +1,9 @@
 package com.simohypers.limusic.data.listentogether
 
 import com.simohypers.limusic.data.db.datasource.LocalDataSource
+import com.simohypers.limusic.domain.data.entities.LocalPlaylistEntity
 import com.simohypers.limusic.domain.data.entities.SearchHistory
+import com.simohypers.limusic.domain.extension.epochMillisToLocalDateTime
 import com.simohypers.limusic.domain.manager.DataStoreManager
 import com.simohypers.limusic.listentogether.DeviceLinkSession
 import com.simohypers.limusic.listentogether.LinkConnection
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -27,6 +30,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -56,6 +60,8 @@ internal class LinkSync(
     private data class Peer(
         /** Null until the user answered "share with this device?". */
         val share: Boolean? = null,
+        /** Null until the user toggled "Sync library" for this device. */
+        val library: Boolean? = null,
         /** The newest play (unix secs) received from this device. */
         @SerialName("plays_since") val playsSince: Long = 0,
     )
@@ -65,6 +71,7 @@ internal class LinkSync(
         val history: Boolean,
         val searches: Boolean,
         val theme: Boolean,
+        val library: Boolean,
     )
 
     private val peers: StateFlow<Map<String, Peer>> =
@@ -80,6 +87,12 @@ internal class LinkSync(
             .map { all -> all.mapNotNull { (id, p) -> p.share?.let { id to it } }.toMap() }
             .stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
+    /** Answered devices: true syncs library (albums, artists, playlists, local playlists) with them. */
+    val libraryShares: StateFlow<Map<String, Boolean>> =
+        peers
+            .map { all -> all.mapNotNull { (id, p) -> p.library?.let { id to it } }.toMap() }
+            .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
     private val _prompt = MutableStateFlow<String?>(null)
 
     /** A device that speaks sync and hasn't been answered yet, by id. */
@@ -93,6 +106,13 @@ internal class LinkSync(
     /** Each device's own answer, from its last hello: true when it shares with this phone. */
     val theirShares: StateFlow<Map<String, Boolean>> =
         heard.map { all -> all.mapValues { it.value.history } }.stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    /** Each device's own library-sync answer, from its last hello. */
+    val theirLibraryShares: StateFlow<Map<String, Boolean>> =
+        heard.map { all -> all.mapValues { it.value.library } }.stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    private val libraryLock = Mutex()
+    private val playlistChunks = mutableMapOf<Triple<String, String, Long>, PlaylistChunkBuffer>()
 
     /** Per device, the newest own play sent to it; the next push starts there. */
     private val sentUpTo = mutableMapOf<String, Long>()
@@ -110,6 +130,7 @@ internal class LinkSync(
                     LinkEvent.Joined, LinkEvent.Kicked -> {
                         heard.value = emptyMap()
                         sentUpTo.clear()
+                        playlistChunks.clear()
                     }
                     else -> Unit
                 }
@@ -144,6 +165,17 @@ internal class LinkSync(
                 online().forEach { hello(it, reply = on) }
             }
         }
+        scope.launch {
+            merge(
+                local.likedAlbumIdsFlow().distinctUntilChanged().drop(1),
+                local.followedArtistIdsFlow().distinctUntilChanged().drop(1),
+                local.likedPlaylistIdsFlow().distinctUntilChanged().drop(1),
+                local.localPlaylistsSyncFlow().distinctUntilChanged().drop(1),
+                local.localPlaylistPairsSyncFlow().distinctUntilChanged().drop(1),
+            ).debounce(500).collect {
+                pushLibraryIfChanged()
+            }
+        }
     }
 
     /** The answer to "share with this device?", from the prompt or its switch on Devices. */
@@ -159,6 +191,17 @@ internal class LinkSync(
                 val all = peersNow()
                 _prompt.value = heard.value.keys.firstOrNull { it in online() && all[it]?.share == null }
             }
+            if (deviceId in online()) hello(deviceId, reply = on)
+        }
+    }
+
+    /** Toggle optional library synchronisation for one linked device pair. */
+    fun setLibrarySharing(
+        deviceId: String,
+        on: Boolean,
+    ) {
+        scope.launch {
+            update(deviceId) { it.copy(library = on) }
             if (deviceId in online()) hello(deviceId, reply = on)
         }
     }
@@ -180,6 +223,7 @@ internal class LinkSync(
                 put("reply", reply)
                 put("history", p?.share == true)
                 put("searches", p?.share == true)
+                put("library", p?.library == true)
                 put("theme", matchNow())
                 put("plays_since", p?.playsSince ?: 0L)
             },
@@ -192,19 +236,23 @@ internal class LinkSync(
     ) {
         val known = peersNow()[from]
         val sharing = known?.share == true
+        val sharingLibrary = known?.library == true
         when (a.str("kind")) {
             "sync_hello" -> {
-                val h = Heard(a.bool("history"), a.bool("searches"), a.bool("theme"))
+                val h = Heard(a.bool("history"), a.bool("searches"), a.bool("theme"), a.bool("library"))
                 heard.value += from to h
                 if (known?.share == null && _prompt.value == null) _prompt.value = from
                 if (a.bool("reply")) hello(from, reply = false)
                 if (sharing && h.history) sendPlays(from, a.long("plays_since"))
                 if (sharing && h.searches) sendSearches(from)
+                if (sharingLibrary && h.library) sendLibrary(from)
                 if (h.theme) sendTheme(from)
             }
             "sync_pull" -> if (sharing && heard.value[from]?.history == true) sendPlays(from, a.long("plays_since"))
             "sync_plays" -> if (sharing) receivePlays(from, a)
             "sync_searches" -> if (sharing) receiveSearches(a)
+            "sync_library_items" -> if (sharingLibrary) receiveLibraryItems(a)
+            "sync_library_playlist" -> if (sharingLibrary) receiveLibraryPlaylist(from, a)
             "sync_theme" -> if (matchNow()) receiveTheme(a)
         }
     }
@@ -286,6 +334,422 @@ internal class LinkSync(
         }
     }
 
+    // ---- Library ----
+
+    private suspend fun loadLibraryLedger(): LibraryLedger =
+        dataStore
+            .getString(KEY_LIBRARY)
+            .first()
+            ?.let { runCatching { json.decodeFromString(LibraryLedger.serializer(), it) }.getOrNull() }
+            ?: LibraryLedger()
+
+    private suspend fun saveLibraryLedger(ledger: LibraryLedger) {
+        dataStore.putString(KEY_LIBRARY, json.encodeToString(LibraryLedger.serializer(), ledger))
+    }
+
+    private suspend fun reconcileLibrary(now: Long): Pair<LibraryLedger, Boolean> {
+        val ledger = loadLibraryLedger()
+        val items = ledger.items.toMutableMap()
+        val removed = ledger.removed.toMutableMap()
+        val playlists = ledger.playlists.toMutableMap()
+        var changed = false
+
+        val presentKeys = mutableSetOf<String>()
+        for (alb in local.getAllLikedAlbums()) {
+            val canon = canonicalLibraryId("album", alb.browseId)
+            if (!isValidLibraryId(canon)) continue
+            val key = libraryItemKey("album", alb.browseId)
+            presentKeys += key
+            val oldRem = removed.remove(key)
+            if (oldRem != null) {
+                items[key] = maxOf(now, oldRem + 1L, 1L)
+                changed = true
+            } else if (key !in items) {
+                items[key] = 1L
+                changed = true
+            }
+        }
+        for (art in local.getAllFollowedArtists()) {
+            val canon = canonicalLibraryId("artist", art.channelId)
+            if (!isValidLibraryId(canon)) continue
+            val key = libraryItemKey("artist", art.channelId)
+            presentKeys += key
+            val oldRem = removed.remove(key)
+            if (oldRem != null) {
+                items[key] = maxOf(now, oldRem + 1L, 1L)
+                changed = true
+            } else if (key !in items) {
+                items[key] = 1L
+                changed = true
+            }
+        }
+        for (pl in local.getAllLikedPlaylists()) {
+            val canon = canonicalLibraryId("playlist", pl.id)
+            if (!isValidLibraryId(canon)) continue
+            val key = libraryItemKey("playlist", pl.id)
+            presentKeys += key
+            val oldRem = removed.remove(key)
+            if (oldRem != null) {
+                items[key] = maxOf(now, oldRem + 1L, 1L)
+                changed = true
+            } else if (key !in items) {
+                items[key] = 1L
+                changed = true
+            }
+        }
+        val goneKeys = items.keys.filter { it !in presentKeys }
+        for (key in goneKeys) {
+            val oldSaved = items.remove(key) ?: continue
+            removed[key] = maxOf(now, oldSaved + 1L, 1L)
+            changed = true
+        }
+        val trimmedRemoved = trimLibraryTombstones(removed)
+
+        val localPlaylists = local.getAllUnsyncedLocalPlaylists()
+        val byLocal = playlists.entries.mapNotNull { (sid, meta) -> meta.localId?.let { it to sid } }.toMap()
+        val seenSyncIds = mutableSetOf<String>()
+        for (lp in localPlaylists) {
+            val pairs = local.getAllPlaylistPairSongByPosition(lp.id)
+            val ids = pairs.map { it.songId }.filter { isValidLibraryId(it) && it.length <= 64 }
+            val hash = libraryPlaylistHash(lp.title, "", ids)
+            val existingSid = byLocal[lp.id]
+            if (existingSid != null) {
+                seenSyncIds += existingSid
+                val meta = playlists[existingSid] ?: continue
+                if (meta.hash != hash) {
+                    val prev = maxOf(meta.updatedAtMs, meta.deletedAtMs)
+                    playlists[existingSid] = meta.copy(updatedAtMs = maxOf(now, prev + 1L, 1L), deletedAtMs = 0L, hash = hash)
+                    changed = true
+                }
+            } else {
+                val sid = newSyncUuid()
+                seenSyncIds += sid
+                val ts = lp.inLibrary.toEpochMsOr(now).coerceAtLeast(1L)
+                playlists[sid] = LibraryPlaylistMeta(localId = lp.id, updatedAtMs = ts, deletedAtMs = 0L, hash = hash)
+                changed = true
+            }
+        }
+        for ((sid, meta) in playlists.toMap()) {
+            if (meta.localId != null && sid !in seenSyncIds) {
+                val prev = maxOf(meta.updatedAtMs, meta.deletedAtMs)
+                playlists[sid] = meta.copy(localId = null, deletedAtMs = maxOf(now, prev + 1L, 1L), hash = "")
+                changed = true
+            }
+        }
+
+        val updated = LibraryLedger(items = items, removed = trimmedRemoved, playlists = playlists)
+        if (changed) saveLibraryLedger(updated)
+        return updated to changed
+    }
+
+    private suspend fun buildLibraryMessages(ledger: LibraryLedger): List<JsonObject> {
+        val wireItems = mutableListOf<WireLibraryItem>()
+        for (alb in local.getAllLikedAlbums()) {
+            val canon = canonicalLibraryId("album", alb.browseId)
+            if (!isValidLibraryId(canon)) continue
+            val key = libraryItemKey("album", alb.browseId)
+            wireItems +=
+                WireLibraryItem(
+                    kind = "album",
+                    id = canon,
+                    title = alb.title,
+                    subtitle = alb.artistName?.joinToString(", ")?.takeIf { it.isNotBlank() },
+                    thumbnail = alb.thumbnails,
+                    atMs = ledger.items[key] ?: 1L,
+                )
+        }
+        for (art in local.getAllFollowedArtists()) {
+            val canon = canonicalLibraryId("artist", art.channelId)
+            if (!isValidLibraryId(canon)) continue
+            val key = libraryItemKey("artist", art.channelId)
+            wireItems +=
+                WireLibraryItem(
+                    kind = "artist",
+                    id = canon,
+                    title = art.name,
+                    subtitle = null,
+                    thumbnail = art.thumbnails,
+                    atMs = ledger.items[key] ?: 1L,
+                )
+        }
+        for (pl in local.getAllLikedPlaylists()) {
+            val canon = canonicalLibraryId("playlist", pl.id)
+            if (!isValidLibraryId(canon)) continue
+            val key = libraryItemKey("playlist", pl.id)
+            wireItems +=
+                WireLibraryItem(
+                    kind = "playlist",
+                    id = canon,
+                    title = pl.title,
+                    subtitle = pl.author?.takeIf { it.isNotBlank() },
+                    thumbnail = pl.thumbnails.takeIf { it.isNotBlank() },
+                    atMs = ledger.items[key] ?: 1L,
+                )
+        }
+        val wireRemoved =
+            ledger.removed.entries.mapNotNull { (key, atMs) ->
+                val idx = key.indexOf(':')
+                if (idx <= 0) return@mapNotNull null
+                val kind = key.substring(0, idx)
+                val id = key.substring(idx + 1)
+                if (!isSavableKind(kind) || !isValidLibraryId(id)) return@mapNotNull null
+                WireLibraryRemoved(kind = kind, id = id, atMs = atMs)
+            }
+
+        val msgs = buildLibraryItemMessages(wireItems, wireRemoved).toMutableList()
+        for ((syncId, meta) in ledger.playlists) {
+            if (meta.localId != null) {
+                val lp = local.getLocalPlaylist(meta.localId) ?: continue
+                val pairs = local.getAllPlaylistPairSongByPosition(meta.localId)
+                val songsById =
+                    if (pairs.isEmpty()) {
+                        emptyMap()
+                    } else {
+                        local.getSongByListVideoIdFull(pairs.map { it.songId }.distinct()).associateBy { it.videoId }
+                    }
+                val wireTracks = pairs.mapNotNull { songsById[it.songId]?.toSyncSongWire() }
+                if (wireTracks.isEmpty()) {
+                    msgs +=
+                        buildJsonObject {
+                            put("kind", "sync_library_playlist")
+                            put("sync_id", syncId)
+                            put("title", lp.title)
+                            put("description", "")
+                            put("updated_at_ms", meta.updatedAtMs)
+                            put("deleted_at_ms", 0L)
+                            put("chunk", 0)
+                            put("chunks", 1)
+                            put("tracks", JsonArray(emptyList()))
+                        }
+                } else {
+                    val chunks = wireTracks.chunked(PLAYLIST_CHUNK)
+                    chunks.forEachIndexed { idx, slice ->
+                        msgs +=
+                            buildJsonObject {
+                                put("kind", "sync_library_playlist")
+                                put("sync_id", syncId)
+                                put("title", lp.title)
+                                put("description", "")
+                                put("updated_at_ms", meta.updatedAtMs)
+                                put("deleted_at_ms", 0L)
+                                put("chunk", idx)
+                                put("chunks", chunks.size)
+                                put("tracks", JsonArray(slice))
+                            }
+                    }
+                }
+            } else if (meta.deletedAtMs > 0L) {
+                msgs +=
+                    buildJsonObject {
+                        put("kind", "sync_library_playlist")
+                        put("sync_id", syncId)
+                        put("title", "")
+                        put("description", "")
+                        put("updated_at_ms", meta.updatedAtMs)
+                        put("deleted_at_ms", meta.deletedAtMs)
+                        put("chunk", 0)
+                        put("chunks", 1)
+                        put("tracks", JsonArray(emptyList()))
+                    }
+            }
+        }
+        return msgs
+    }
+
+    private suspend fun sendLibrary(to: String) {
+        val msgs =
+            libraryLock.withLock {
+                val (ledger, _) = reconcileLibrary(nowMs())
+                buildLibraryMessages(ledger)
+            }
+        msgs.forEach { session.sync(to, it) }
+    }
+
+    private suspend fun pushLibraryIfChanged() {
+        val all = peersNow()
+        val targets = online().filter { id -> all[id]?.library == true && heard.value[id]?.library == true }
+        val msgs =
+            libraryLock.withLock {
+                val (ledger, changed) = reconcileLibrary(nowMs())
+                if (!changed || targets.isEmpty()) return
+                buildLibraryMessages(ledger)
+            }
+        targets.forEach { to -> msgs.forEach { session.sync(to, it) } }
+    }
+
+    private suspend fun receiveLibraryItems(a: JsonObject) {
+        libraryLock.withLock {
+            val (ledger, _) = reconcileLibrary(nowMs())
+            val items = ledger.items.toMutableMap()
+            val removed = ledger.removed.toMutableMap()
+            var changed = false
+
+            val likedAlbums = local.getAllLikedAlbums().associateBy { canonicalLibraryId("album", it.browseId) }
+            val followedArtists = local.getAllFollowedArtists().associateBy { canonicalLibraryId("artist", it.channelId) }
+            val likedPlaylists = local.getAllLikedPlaylists().associateBy { canonicalLibraryId("playlist", it.id) }
+
+            (a["items"] as? JsonArray).orEmpty().mapNotNull(::parseLibraryItem).forEach { item ->
+                val key = libraryItemKey(item.kind, item.id)
+                val localRem = removed[key] ?: 0L
+                val localSaved = items[key] ?: 0L
+                val exists =
+                    when (item.kind) {
+                        "album" -> item.id in likedAlbums
+                        "artist" -> item.id in followedArtists
+                        "playlist" -> item.id in likedPlaylists
+                        else -> false
+                    }
+                if (item.atMs >= localRem && (!exists || item.atMs > localSaved)) {
+                    if (!exists) {
+                        when (item.kind) {
+                            "album" -> {
+                                val existing = local.getAlbum(item.id)
+                                if (existing != null) {
+                                    local.updateAlbumLiked(1, existing.browseId)
+                                } else {
+                                    local.insertAlbum(albumFromWire(item))
+                                }
+                            }
+                            "artist" -> {
+                                val existing = local.getArtist(item.id)
+                                if (existing != null) {
+                                    local.updateFollowed(1, existing.channelId)
+                                } else {
+                                    local.insertArtist(artistFromWire(item))
+                                }
+                            }
+                            "playlist" -> {
+                                val existing = local.getPlaylist(item.id) ?: local.getPlaylist("VL${item.id}")
+                                if (existing != null) {
+                                    local.updatePlaylistLiked(1, existing.id)
+                                } else {
+                                    local.insertPlaylist(playlistFromWire(item))
+                                }
+                            }
+                        }
+                    }
+                    val nextTs = maxOf(localSaved, item.atMs)
+                    if (items[key] != nextTs) {
+                        items[key] = nextTs
+                        changed = true
+                    }
+                    if (removed.remove(key) != null) changed = true
+                }
+            }
+
+            (a["removed"] as? JsonArray).orEmpty().mapNotNull(::parseLibraryRemoved).forEach { rem ->
+                val key = libraryItemKey(rem.kind, rem.id)
+                val localSaved = items[key] ?: 0L
+                val localRem = removed[key] ?: 0L
+                if (rem.atMs > localSaved) {
+                    when (rem.kind) {
+                        "album" -> likedAlbums[rem.id]?.let { local.updateAlbumLiked(0, it.browseId) }
+                        "artist" -> followedArtists[rem.id]?.let { local.updateFollowed(0, it.channelId) }
+                        "playlist" -> likedPlaylists[rem.id]?.let { local.updatePlaylistLiked(0, it.id) }
+                    }
+                    if (items.remove(key) != null) changed = true
+                    val nextTs = maxOf(localRem, rem.atMs)
+                    if (removed[key] != nextTs) {
+                        removed[key] = nextTs
+                        changed = true
+                    }
+                }
+            }
+
+            if (changed) {
+                saveLibraryLedger(ledger.copy(items = items, removed = trimLibraryTombstones(removed)))
+            }
+        }
+    }
+
+    private suspend fun receiveLibraryPlaylist(
+        from: String,
+        a: JsonObject,
+    ) {
+        val syncId = a.str("sync_id")?.trim()?.takeIf(::isValidLibraryId) ?: return
+        val updatedAtMs = a.long("updated_at_ms").coerceAtLeast(0L)
+        val deletedAtMs = a.long("deleted_at_ms").coerceAtLeast(0L)
+        val remoteTs = maxOf(updatedAtMs, deletedAtMs)
+        if (remoteTs <= 0L) return
+        val chunk = a.long("chunk").toInt()
+        val chunks = a.long("chunks").toInt()
+        if (chunks <= 0 || chunks > MAX_LIB_CHUNKS || chunk !in 0 until chunks) return
+        val rawTracks = (a["tracks"] as? JsonArray).orEmpty().toList()
+        val title = a.str("title").orEmpty()
+        val description = a.str("description").orEmpty()
+
+        val assembled: Triple<String, String, List<JsonElement>>? =
+            libraryLock.withLock {
+                if (chunks == 1) {
+                    Triple(title, description, rawTracks)
+                } else {
+                    val key = Triple(from, syncId, updatedAtMs)
+                    val buf =
+                        playlistChunks.getOrPut(key) {
+                            PlaylistChunkBuffer(title, description, deletedAtMs, chunks)
+                        }
+                    if (buf.chunks != chunks) {
+                        buf.parts.clear()
+                        buf.chunks = chunks
+                    }
+                    buf.title = title
+                    buf.description = description
+                    buf.deletedAtMs = maxOf(buf.deletedAtMs, deletedAtMs)
+                    buf.parts[chunk] = rawTracks
+                    if (buf.parts.size == buf.chunks) {
+                        playlistChunks.remove(key)
+                        val all = (0 until buf.chunks).flatMap { buf.parts[it].orEmpty() }
+                        Triple(buf.title, buf.description, all)
+                    } else {
+                        null
+                    }
+                }
+            }
+
+        val (finalRawTitle, _, allTracks) = assembled ?: return
+
+        libraryLock.withLock {
+            val (ledger, _) = reconcileLibrary(nowMs())
+            val playlists = ledger.playlists.toMutableMap()
+            val localMeta = playlists[syncId] ?: LibraryPlaylistMeta()
+            val localTs = maxOf(localMeta.updatedAtMs, localMeta.deletedAtMs)
+            if (remoteTs <= localTs) return
+
+            if (deletedAtMs > updatedAtMs) {
+                localMeta.localId?.let { local.deleteLocalPlaylist(it) }
+                playlists[syncId] = LibraryPlaylistMeta(localId = null, updatedAtMs = updatedAtMs, deletedAtMs = deletedAtMs, hash = "")
+                saveLibraryLedger(ledger.copy(playlists = playlists))
+            } else {
+                val finalTitle = finalRawTitle.trim().ifEmpty { "Synced playlist" }
+                val songs = allTracks.mapNotNull { it.toSyncSongEntity(updatedAtMs) }
+                // Insert song rows first to satisfy pair_song_local_playlist FK constraint.
+                if (songs.isNotEmpty()) local.insertSongs(songs)
+                val videoIds = songs.map { it.videoId }.distinct()
+                val existingId = localMeta.localId?.takeIf { local.getLocalPlaylist(it) != null }
+                val localId =
+                    if (existingId != null) {
+                        local.replaceLocalPlaylistTracks(existingId, finalTitle, videoIds)
+                        existingId
+                    } else {
+                        val created =
+                            local.insertLocalPlaylistWithTracks(
+                                LocalPlaylistEntity(
+                                    title = finalTitle,
+                                    thumbnail = songs.firstOrNull()?.thumbnails,
+                                    inLibrary = epochMillisToLocalDateTime(updatedAtMs.coerceAtLeast(1L)),
+                                ),
+                                videoIds,
+                            )
+                        if (created == -1L) return
+                        created
+                    }
+                val hash = libraryPlaylistHash(finalTitle, "", videoIds)
+                playlists[syncId] = LibraryPlaylistMeta(localId = localId, updatedAtMs = updatedAtMs, deletedAtMs = 0L, hash = hash)
+                saveLibraryLedger(ledger.copy(playlists = playlists))
+            }
+        }
+    }
+
     // ---- Theme ----
 
     private suspend fun themeAt(): Long = dataStore.getString(KEY_THEME_AT).first()?.toLongOrNull() ?: 0L
@@ -357,6 +821,7 @@ internal class LinkSync(
         private const val TRUE = "TRUE"
         private const val FALSE = "FALSE"
         private const val KEY_PEERS = "link_sync_peers"
+        private const val KEY_LIBRARY = "link_sync_library"
         const val KEY_MATCH_THEME = "link_match_theme"
         private const val KEY_THEME_AT = "appearance_at"
 

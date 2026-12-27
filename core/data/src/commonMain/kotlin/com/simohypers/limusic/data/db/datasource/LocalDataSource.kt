@@ -601,6 +601,30 @@ internal class LocalDataSource(
     suspend fun getAllPlaylistPairSongByPosition(playlistId: Long) =
         databaseDao.getAllPlaylistPairSongByPosition(playlistId)
 
+    fun likedAlbumIdsFlow() = databaseDao.likedAlbumIdsFlow()
+
+    fun followedArtistIdsFlow() = databaseDao.followedArtistIdsFlow()
+
+    fun likedPlaylistIdsFlow() = databaseDao.likedPlaylistIdsFlow()
+
+    fun localPlaylistsSyncFlow() = databaseDao.localPlaylistsSyncFlow()
+
+    fun localPlaylistPairsSyncFlow() = databaseDao.localPlaylistPairsSyncFlow()
+
+    suspend fun getAllLikedAlbums() = databaseDao.getAllLikedAlbums()
+
+    suspend fun getAllFollowedArtists() = databaseDao.getAllFollowedArtists()
+
+    suspend fun getAllLikedPlaylists() = databaseDao.getAllLikedPlaylists()
+
+    suspend fun getAllUnsyncedLocalPlaylists() = databaseDao.getAllUnsyncedLocalPlaylists()
+
+    suspend fun replaceLocalPlaylistTracks(
+        playlistId: Long,
+        title: String,
+        videoIds: List<String>,
+    ) = databaseDao.replaceLocalPlaylistTracks(playlistId, title, videoIds)
+
     suspend fun shiftPositionsForward(
         playlistId: Long,
         from: Int,

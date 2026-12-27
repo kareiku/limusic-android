@@ -50,6 +50,12 @@ interface DeviceLinkRepository {
         on: Boolean,
     )
 
+    /** Sync saved albums, artists, playlists, and local playlists with [deviceId], or stop. */
+    fun setLibrarySharing(
+        deviceId: String,
+        on: Boolean,
+    )
+
     /** Appearance's "Match my other devices". */
     val matchTheme: StateFlow<Boolean>
 

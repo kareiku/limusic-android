@@ -95,6 +95,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.ui.semantics.Role
 import limusic.composeapp.generated.resources.devices_share
 import limusic.composeapp.generated.resources.devices_share_hint
+import limusic.composeapp.generated.resources.devices_share_library
+import limusic.composeapp.generated.resources.devices_share_library_hint
 import limusic.composeapp.generated.resources.devices_share_off_there
 import androidx.compose.material3.TextButton
 import com.simohypers.limusic.domain.repository.DeviceLinkRepository
@@ -191,6 +193,31 @@ fun DevicesSettingsScreen(
                 }
                 Spacer(Modifier.width(10.dp))
                 Switch(checked = sharing, onCheckedChange = null)
+            }
+            val sharingLibrary = live?.sharingLibrary == true
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(rounded(12.dp))
+                    .toggleable(value = sharingLibrary, role = Role.Switch) { viewModel.setLibrarySharing(device.id, it) }
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(Res.string.devices_share_library), style = typo().labelMedium, color = colors.content)
+                    Spacer(Modifier.height(2.dp))
+                    Text(stringResource(Res.string.devices_share_library_hint), style = typo().bodySmall, color = colors.subtitle)
+                    if (sharingLibrary && live?.sharedLibraryBack == false) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            stringResource(Res.string.devices_share_off_there, device.name),
+                            style = typo().bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(checked = sharingLibrary, onCheckedChange = null)
             }
             Column(
                 Modifier
