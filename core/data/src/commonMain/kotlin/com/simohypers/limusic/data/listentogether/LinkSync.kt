@@ -380,11 +380,11 @@ internal class LinkSync(
         for (lp in localPlaylists) {
             val pairs = local.getAllPlaylistPairSongByPosition(lp.id)
             val ids = pairs.map { it.songId }.filter { isValidLibraryId(it) && it.length <= 64 }
-            val hash = libraryPlaylistHash(lp.title, "", ids)
             val existingSid = byLocal[lp.id]
             if (existingSid != null) {
                 seenSyncIds += existingSid
                 val meta = playlists[existingSid] ?: continue
+                val hash = libraryPlaylistHash(lp.title, meta.description, ids)
                 if (meta.hash != hash) {
                     val prev = maxOf(meta.updatedAtMs, meta.deletedAtMs)
                     playlists[existingSid] = meta.copy(updatedAtMs = maxOf(now, prev + 1L, 1L), deletedAtMs = 0L, hash = hash)
@@ -394,6 +394,7 @@ internal class LinkSync(
                 val sid = newSyncUuid()
                 seenSyncIds += sid
                 val ts = now.coerceAtLeast(1L)
+                val hash = libraryPlaylistHash(lp.title, "", ids)
                 playlists[sid] = LibraryPlaylistMeta(localId = lp.id, updatedAtMs = ts, deletedAtMs = 0L, hash = hash)
                 playlistsChanged = true
             }
@@ -401,7 +402,7 @@ internal class LinkSync(
         for ((sid, meta) in playlists.toMap()) {
             if (meta.localId != null && sid !in seenSyncIds) {
                 val prev = maxOf(meta.updatedAtMs, meta.deletedAtMs)
-                playlists[sid] = meta.copy(localId = null, deletedAtMs = maxOf(now, prev + 1L, 1L), hash = "")
+                playlists[sid] = meta.copy(localId = null, deletedAtMs = maxOf(now, prev + 1L, 1L), hash = "", description = "")
                 playlistsChanged = true
             }
         }
@@ -491,7 +492,7 @@ internal class LinkSync(
                             put("kind", "sync_library_playlist")
                             put("sync_id", syncId)
                             put("title", lp.title)
-                            put("description", "")
+                            put("description", meta.description)
                             put("updated_at_ms", meta.updatedAtMs)
                             put("deleted_at_ms", 0L)
                             put("chunk", 0)
@@ -506,7 +507,7 @@ internal class LinkSync(
                                 put("kind", "sync_library_playlist")
                                 put("sync_id", syncId)
                                 put("title", lp.title)
-                                put("description", "")
+                                put("description", meta.description)
                                 put("updated_at_ms", meta.updatedAtMs)
                                 put("deleted_at_ms", 0L)
                                 put("chunk", idx)
@@ -677,7 +678,7 @@ internal class LinkSync(
                 }
             }
 
-        val (finalRawTitle, _, allTracks) = assembled ?: return
+        val (finalRawTitle, finalDescription, allTracks) = assembled ?: return
 
         val relayMsgs =
             libraryLock.withLock {
@@ -688,7 +689,7 @@ internal class LinkSync(
                 val finalTitle = finalRawTitle.trim().ifEmpty { "Synced playlist" }
                 val songs = if (isDelete) emptyList() else allTracks.mapNotNull { it.toSyncSongEntity(updatedAtMs) }
                 val videoIds = if (isDelete) emptyList() else songs.map { it.videoId }.distinct()
-                val remoteHash = if (isDelete) "" else libraryPlaylistHash(finalTitle, "", videoIds)
+                val remoteHash = if (isDelete) "" else libraryPlaylistHash(finalTitle, finalDescription, videoIds)
                 if (
                     !shouldApplyRemotePlaylist(
                         localMeta.updatedAtMs,
@@ -730,7 +731,14 @@ internal class LinkSync(
                                 if (created == -1L) return
                                 created
                             }
-                        playlists[syncId] = LibraryPlaylistMeta(localId = localId, updatedAtMs = updatedAtMs, deletedAtMs = 0L, hash = remoteHash)
+                        playlists[syncId] =
+                            LibraryPlaylistMeta(
+                                localId = localId,
+                                updatedAtMs = updatedAtMs,
+                                deletedAtMs = 0L,
+                                hash = remoteHash,
+                                description = finalDescription,
+                            )
                         ledger.copy(playlists = playlists).also { saveLibraryLedger(it) }
                     }
                 buildLibraryPlaylistMsgs(updatedLedger, setOf(syncId))

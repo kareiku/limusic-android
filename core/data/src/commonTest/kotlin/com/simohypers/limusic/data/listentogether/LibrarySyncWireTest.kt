@@ -243,4 +243,28 @@ class LibrarySyncWireTest {
             )
         assertEquals(listOf("vid_a", "vid_b", "LOCAL:/phone/a.mp3", "LOCAL:/phone/b.mp3"), merged)
     }
+
+    @Test
+    fun playlistMetaPreservesDescriptionAndDefaultsWhenMissing() {
+        val parser = Json { ignoreUnknownKeys = true }
+        val legacy = parser.decodeFromString(
+            LibraryPlaylistMeta.serializer(),
+            """{"local_id":7,"updated_at_ms":1000,"deleted_at_ms":0,"hash":"abcd"}""",
+        )
+        assertEquals("", legacy.description)
+
+        val withDesc =
+            LibraryPlaylistMeta(
+                localId = 7L,
+                updatedAtMs = 2000L,
+                deletedAtMs = 0L,
+                hash = libraryPlaylistHash("Road trip", "Weekend drive", listOf("vid_1")),
+                description = "Weekend drive",
+            )
+        val encoded = parser.encodeToString(LibraryPlaylistMeta.serializer(), withDesc)
+        val decoded = parser.decodeFromString(LibraryPlaylistMeta.serializer(), encoded)
+        assertEquals("Weekend drive", decoded.description)
+        assertEquals(withDesc.hash, decoded.hash)
+        assertTrue(decoded.hash != libraryPlaylistHash("Road trip", "", listOf("vid_1")))
+    }
 }

@@ -43,6 +43,7 @@ internal data class LibraryPlaylistMeta(
     @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
     @SerialName("deleted_at_ms") val deletedAtMs: Long = 0L,
     val hash: String = "",
+    val description: String = "",
 )
 
 internal data class PlaylistChunkBuffer(
