@@ -11,6 +11,8 @@ import com.simohypers.limusic.listentogether.LinkEvent
 import com.simohypers.limusic.logger.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -113,6 +115,19 @@ internal class LinkSync(
 
     private val libraryLock = Mutex()
     private val playlistChunks = mutableMapOf<Triple<String, String, Long>, PlaylistChunkBuffer>()
+    private val pendingPushItems = mutableSetOf<String>()
+    private val pendingPushRemoved = mutableSetOf<String>()
+    private val pendingPushPlaylists = mutableSetOf<String>()
+    private val libraryPushSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    private data class LibraryReconcileDelta(
+        val ledger: LibraryLedger,
+        val changedItems: Set<String>,
+        val changedRemoved: Set<String>,
+        val changedPlaylists: Set<String>,
+    ) {
+        val changed: Boolean get() = changedItems.isNotEmpty() || changedRemoved.isNotEmpty() || changedPlaylists.isNotEmpty()
+    }
 
     /** Per device, the newest own play sent to it; the next push starts there. */
     private val sentUpTo = mutableMapOf<String, Long>()
@@ -125,12 +140,13 @@ internal class LinkSync(
             session.events.collect { e ->
                 when (e) {
                     is LinkEvent.PeerOnline -> hello(e.id, reply = true)
+                    is LinkEvent.PeerOffline -> libraryLock.withLock { playlistChunks.keys.removeAll { it.first == e.id } }
                     is LinkEvent.Sync -> runCatching { onSync(e.from, e.action) }.onFailure { Logger.e(TAG, "sync from ${e.from}: ${it.message}") }
                     // Back in the room: the others say hello again and say what they share.
                     LinkEvent.Joined, LinkEvent.Kicked -> {
                         heard.value = emptyMap()
                         sentUpTo.clear()
-                        playlistChunks.clear()
+                        libraryLock.withLock { playlistChunks.clear() }
                     }
                     else -> Unit
                 }
@@ -170,14 +186,21 @@ internal class LinkSync(
             libraryLock.withLock { reconcileLibrary(nowMs()) }
         }
         scope.launch {
+            // Reconcile immediately on Room changes so offline mutation timestamps are accurate
+            // even if the app closes within 500 ms; only the network broadcast is debounced.
             merge(
                 local.likedAlbumIdsFlow().distinctUntilChanged().drop(1),
                 local.followedArtistIdsFlow().distinctUntilChanged().drop(1),
                 local.likedPlaylistIdsFlow().distinctUntilChanged().drop(1),
                 local.localPlaylistsSyncFlow().distinctUntilChanged().drop(1),
                 local.localPlaylistPairsSyncFlow().distinctUntilChanged().drop(1),
-            ).debounce(500).collect {
-                pushLibraryIfChanged()
+            ).collect {
+                reconcileAndQueueLibrary()
+            }
+        }
+        scope.launch {
+            libraryPushSignal.debounce(500).collect {
+                flushPendingLibraryPush()
             }
         }
     }
@@ -219,7 +242,7 @@ internal class LinkSync(
         reply: Boolean,
     ) {
         val p = peersNow()[to]
-        session.sync(
+        session.syncNow(
             to,
             buildJsonObject {
                 put("kind", "sync_hello")
@@ -270,7 +293,7 @@ internal class LinkSync(
         val rows = local.getOwnListensSince(since, PAGE)
         sentUpTo[to] = rows.lastOrNull()?.playedAt ?: since
         if (rows.isEmpty()) return
-        session.sync(
+        session.syncNow(
             to,
             buildJsonObject {
                 put("kind", "sync_plays")
@@ -298,7 +321,7 @@ internal class LinkSync(
         // Only a page that moved the cursor asks for the next, so a repeat page (two hellos
         // crossing, a switch flipped twice) ends its chain instead of paging the history again.
         if (a.bool("more") && newest > before.playsSince) {
-            session.sync(
+            session.syncNow(
                 from,
                 buildJsonObject {
                     put("kind", "sync_pull")
@@ -319,7 +342,7 @@ internal class LinkSync(
     private suspend fun sendSearches(to: String) {
         val s = searchState()
         val body = json.encodeToJsonElement(SearchState.serializer(), s) as JsonObject
-        session.sync(to, JsonObject(mapOf("kind" to JsonPrimitive("sync_searches")) + body))
+        session.syncNow(to, JsonObject(mapOf("kind" to JsonPrimitive("sync_searches")) + body))
     }
 
     private suspend fun receiveSearches(a: JsonObject) {
@@ -351,10 +374,10 @@ internal class LinkSync(
         dataStore.putString(KEY_LIBRARY, json.encodeToString(LibraryLedger.serializer(), ledger))
     }
 
-    private suspend fun reconcileLibrary(now: Long): Pair<LibraryLedger, Boolean> {
+    private suspend fun reconcileLibrary(now: Long): LibraryReconcileDelta {
         val ledger = loadLibraryLedger()
         val playlists = ledger.playlists.toMutableMap()
-        var playlistsChanged = false
+        val changedPlaylists = mutableSetOf<String>()
 
         val presentKeys = mutableSetOf<String>()
         for (alb in local.getAllLikedAlbums()) {
@@ -388,7 +411,7 @@ internal class LinkSync(
                 if (meta.hash != hash) {
                     val prev = maxOf(meta.updatedAtMs, meta.deletedAtMs)
                     playlists[existingSid] = meta.copy(updatedAtMs = maxOf(now, prev + 1L, 1L), deletedAtMs = 0L, hash = hash)
-                    playlistsChanged = true
+                    changedPlaylists += existingSid
                 }
             } else {
                 val sid = newSyncUuid()
@@ -396,29 +419,40 @@ internal class LinkSync(
                 val ts = now.coerceAtLeast(1L)
                 val hash = libraryPlaylistHash(lp.title, "", ids)
                 playlists[sid] = LibraryPlaylistMeta(localId = lp.id, updatedAtMs = ts, deletedAtMs = 0L, hash = hash)
-                playlistsChanged = true
+                changedPlaylists += sid
             }
         }
         for ((sid, meta) in playlists.toMap()) {
             if (meta.localId != null && sid !in seenSyncIds) {
                 val prev = maxOf(meta.updatedAtMs, meta.deletedAtMs)
                 playlists[sid] = meta.copy(localId = null, deletedAtMs = maxOf(now, prev + 1L, 1L), hash = "", description = "")
-                playlistsChanged = true
+                changedPlaylists += sid
             }
         }
 
-        val changed = savedRes.changed || playlistsChanged
         val updated = LibraryLedger(items = savedRes.items, removed = savedRes.removed, playlists = playlists)
-        if (changed) saveLibraryLedger(updated)
-        return updated to changed
+        val delta =
+            LibraryReconcileDelta(
+                ledger = updated,
+                changedItems = savedRes.changedItems,
+                changedRemoved = savedRes.changedRemoved,
+                changedPlaylists = changedPlaylists,
+            )
+        if (delta.changed) saveLibraryLedger(updated)
+        return delta
     }
 
-    private suspend fun buildLibraryItemMsgs(ledger: LibraryLedger): List<JsonObject> {
+    private suspend fun buildLibraryItemMsgs(
+        ledger: LibraryLedger,
+        onlyItems: Set<String>? = null,
+        onlyRemoved: Set<String>? = null,
+    ): List<JsonObject> {
         val wireItems = mutableListOf<WireLibraryItem>()
         for (alb in local.getAllLikedAlbums()) {
             val canon = canonicalLibraryId("album", alb.browseId)
             if (!isValidLibraryId(canon)) continue
             val key = libraryItemKey("album", alb.browseId)
+            if (onlyItems != null && key !in onlyItems) continue
             wireItems +=
                 WireLibraryItem(
                     kind = "album",
@@ -433,6 +467,7 @@ internal class LinkSync(
             val canon = canonicalLibraryId("artist", art.channelId)
             if (!isValidLibraryId(canon)) continue
             val key = libraryItemKey("artist", art.channelId)
+            if (onlyItems != null && key !in onlyItems) continue
             wireItems +=
                 WireLibraryItem(
                     kind = "artist",
@@ -447,6 +482,7 @@ internal class LinkSync(
             val canon = canonicalLibraryId("playlist", pl.id)
             if (!isValidLibraryId(canon)) continue
             val key = libraryItemKey("playlist", pl.id)
+            if (onlyItems != null && key !in onlyItems) continue
             wireItems +=
                 WireLibraryItem(
                     kind = "playlist",
@@ -459,6 +495,7 @@ internal class LinkSync(
         }
         val wireRemoved =
             ledger.removed.entries.mapNotNull { (key, atMs) ->
+                if (onlyRemoved != null && key !in onlyRemoved) return@mapNotNull null
                 val idx = key.indexOf(':')
                 if (idx <= 0) return@mapNotNull null
                 val kind = key.substring(0, idx)
@@ -540,22 +577,53 @@ internal class LinkSync(
     private suspend fun sendLibrary(to: String) {
         val msgs =
             libraryLock.withLock {
-                val (ledger, _) = reconcileLibrary(nowMs())
-                buildLibraryMessages(ledger)
+                val delta = reconcileLibrary(nowMs())
+                buildLibraryMessages(delta.ledger)
             }
-        msgs.forEach { session.sync(to, it) }
+        msgs.forEach { session.syncNow(to, it) }
     }
 
-    private suspend fun pushLibraryIfChanged() {
+    private suspend fun reconcileAndQueueLibrary() {
+        val changed =
+            libraryLock.withLock {
+                val delta = reconcileLibrary(nowMs())
+                if (delta.changed) {
+                    pendingPushItems += delta.changedItems
+                    pendingPushRemoved += delta.changedRemoved
+                    pendingPushPlaylists += delta.changedPlaylists
+                }
+                delta.changed
+            }
+        if (changed) libraryPushSignal.tryEmit(Unit)
+    }
+
+    private suspend fun flushPendingLibraryPush() {
         val all = peersNow()
         val targets = online().filter { id -> all[id]?.library == true && heard.value[id]?.library == true }
         val msgs =
             libraryLock.withLock {
-                val (ledger, changed) = reconcileLibrary(nowMs())
-                if (!changed || targets.isEmpty()) return
-                buildLibraryMessages(ledger)
+                val itemKeys = pendingPushItems.toSet().also { pendingPushItems.clear() }
+                val removedKeys = pendingPushRemoved.toSet().also { pendingPushRemoved.clear() }
+                val playlistIds = pendingPushPlaylists.toSet().also { pendingPushPlaylists.clear() }
+                if (targets.isEmpty() || (itemKeys.isEmpty() && removedKeys.isEmpty() && playlistIds.isEmpty())) {
+                    return
+                }
+                val ledger = loadLibraryLedger()
+                val itemMsgs =
+                    if (itemKeys.isEmpty() && removedKeys.isEmpty()) {
+                        emptyList()
+                    } else {
+                        buildLibraryItemMsgs(ledger, onlyItems = itemKeys, onlyRemoved = removedKeys)
+                    }
+                val playlistMsgs =
+                    if (playlistIds.isEmpty()) {
+                        emptyList()
+                    } else {
+                        buildLibraryPlaylistMsgs(ledger, onlySyncIds = playlistIds)
+                    }
+                itemMsgs + playlistMsgs
             }
-        targets.forEach { to -> msgs.forEach { session.sync(to, it) } }
+        targets.forEach { to -> msgs.forEach { session.syncNow(to, it) } }
     }
 
     private suspend fun relayLibrary(
@@ -565,7 +633,7 @@ internal class LinkSync(
         if (msgs.isEmpty()) return
         val all = peersNow()
         val targets = online().filter { id -> id != from && all[id]?.library == true && heard.value[id]?.library == true }
-        targets.forEach { to -> msgs.forEach { session.sync(to, it) } }
+        targets.forEach { to -> msgs.forEach { session.syncNow(to, it) } }
     }
 
     private suspend fun receiveLibraryItems(
@@ -574,7 +642,7 @@ internal class LinkSync(
     ) {
         val relayMsgs =
             libraryLock.withLock {
-                val (ledger, _) = reconcileLibrary(nowMs())
+                val ledger = reconcileLibrary(nowMs()).ledger
                 val likedAlbums = local.getAllLikedAlbums().groupBy { canonicalLibraryId("album", it.browseId) }
                 val followedArtists = local.getAllFollowedArtists().groupBy { canonicalLibraryId("artist", it.channelId) }
                 val likedPlaylists = local.getAllLikedPlaylists().groupBy { canonicalLibraryId("playlist", it.id) }
@@ -650,12 +718,15 @@ internal class LinkSync(
         val title = a.str("title").orEmpty()
         val description = a.str("description").orEmpty()
 
-        val assembled: Triple<String, String, List<JsonElement>>? =
+        val assembled: AssembledPlaylist? =
             libraryLock.withLock {
                 if (chunks == 1) {
-                    Triple(title, description, rawTracks)
+                    AssembledPlaylist(title, description, deletedAtMs, rawTracks)
                 } else {
                     val key = Triple(from, syncId, updatedAtMs)
+                    if (key !in playlistChunks && playlistChunks.size >= MAX_LIB_CHUNK_BUFFERS) {
+                        playlistChunks.keys.firstOrNull()?.let { playlistChunks.remove(it) }
+                    }
                     val buf =
                         playlistChunks.getOrPut(key) {
                             PlaylistChunkBuffer(title, description, deletedAtMs, chunks)
@@ -671,21 +742,25 @@ internal class LinkSync(
                     if (buf.parts.size == buf.chunks) {
                         playlistChunks.remove(key)
                         val all = (0 until buf.chunks).flatMap { buf.parts[it].orEmpty() }
-                        Triple(buf.title, buf.description, all)
+                        AssembledPlaylist(buf.title, buf.description, buf.deletedAtMs, all)
                     } else {
                         null
                     }
                 }
             }
 
-        val (finalRawTitle, finalDescription, allTracks) = assembled ?: return
+        val done = assembled ?: return
+        val finalRawTitle = done.title
+        val finalDescription = done.description
+        val assembledDeletedAtMs = done.deletedAtMs
+        val allTracks = done.tracks
 
         val relayMsgs =
             libraryLock.withLock {
-                val (ledger, _) = reconcileLibrary(nowMs())
+                val ledger = reconcileLibrary(nowMs()).ledger
                 val playlists = ledger.playlists.toMutableMap()
                 val localMeta = playlists[syncId] ?: LibraryPlaylistMeta()
-                val isDelete = deletedAtMs > updatedAtMs
+                val isDelete = assembledDeletedAtMs > updatedAtMs
                 val finalTitle = finalRawTitle.trim().ifEmpty { "Synced playlist" }
                 val songs = if (isDelete) emptyList() else allTracks.mapNotNull { it.toSyncSongEntity(updatedAtMs) }
                 val videoIds = if (isDelete) emptyList() else songs.map { it.videoId }.distinct()
@@ -696,7 +771,7 @@ internal class LinkSync(
                         localMeta.deletedAtMs,
                         localMeta.hash,
                         updatedAtMs,
-                        deletedAtMs,
+                        assembledDeletedAtMs,
                         remoteHash,
                     )
                 ) {
@@ -706,7 +781,13 @@ internal class LinkSync(
                 val updatedLedger =
                     if (isDelete) {
                         localMeta.localId?.let { local.deleteLocalPlaylist(it) }
-                        playlists[syncId] = LibraryPlaylistMeta(localId = null, updatedAtMs = updatedAtMs, deletedAtMs = deletedAtMs, hash = "")
+                        playlists[syncId] =
+                            LibraryPlaylistMeta(
+                                localId = null,
+                                updatedAtMs = updatedAtMs,
+                                deletedAtMs = assembledDeletedAtMs,
+                                hash = "",
+                            )
                         ledger.copy(playlists = playlists).also { saveLibraryLedger(it) }
                     } else {
                         // Insert song rows first to satisfy pair_song_local_playlist FK constraint.
@@ -751,7 +832,7 @@ internal class LinkSync(
     private suspend fun themeAt(): Long = dataStore.getString(KEY_THEME_AT).first()?.toLongOrNull() ?: 0L
 
     private suspend fun sendTheme(to: String) {
-        session.sync(to, parseObject(dataStore.getString(KEY_APPEARANCE).first()).toThemeWire(themeAt()))
+        session.syncNow(to, parseObject(dataStore.getString(KEY_APPEARANCE).first()).toThemeWire(themeAt()))
     }
 
     private suspend fun receiveTheme(a: JsonObject) {

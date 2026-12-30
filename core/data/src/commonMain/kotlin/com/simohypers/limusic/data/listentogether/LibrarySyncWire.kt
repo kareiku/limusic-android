@@ -28,6 +28,7 @@ import kotlin.time.ExperimentalTime
 internal const val MAX_LIB_ITEMS = 100
 internal const val PLAYLIST_CHUNK = 150
 internal const val MAX_LIB_CHUNKS = 50
+internal const val MAX_LIB_CHUNK_BUFFERS = 32
 internal const val MAX_LIB_TOMBSTONES = 1000
 
 @Serializable
@@ -52,6 +53,13 @@ internal data class PlaylistChunkBuffer(
     var deletedAtMs: Long,
     var chunks: Int,
     val parts: MutableMap<Int, List<JsonElement>> = mutableMapOf(),
+)
+
+internal data class AssembledPlaylist(
+    val title: String,
+    val description: String,
+    val deletedAtMs: Long,
+    val tracks: List<JsonElement>,
 )
 
 internal data class WireLibraryItem(
