@@ -147,4 +147,90 @@ class LibrarySyncWireTest {
         assertEquals("dQw4w9WgXcQ", song.videoId)
         assertEquals("One", song.artistName?.first())
     }
+
+    @Test
+    fun reconcileSeedsNewItemsWithCurrentEpochAndAdvancesRemovals() {
+        val now = 1_765_200_000_000L
+        val first = reconcileSavedLedger(setOf("album:A"), emptyMap(), emptyMap(), now)
+        assertEquals(now, first.items["album:A"])
+        assertTrue(first.changed)
+
+        // Removing A creates tombstone strictly newer than save epoch.
+        val removed = reconcileSavedLedger(emptySet(), first.items, first.removed, now + 1000L)
+        assertNull(removed.items["album:A"])
+        assertEquals(now + 1000L, removed.removed["album:A"])
+
+        // Re-adding A clears tombstone and advances past old tombstone even if clock lagged.
+        val readded = reconcileSavedLedger(setOf("album:A"), removed.items, removed.removed, now + 500L)
+        assertEquals(now + 1001L, readded.items["album:A"])
+        assertNull(readded.removed["album:A"])
+    }
+
+    @Test
+    fun mergeSavedItemsHandlesDifferentAndSameAlbumConflicts() {
+        // Different albums: local has X@1000, Y@2000; phone removed X@1500.
+        val diff =
+            mergeSavedItems(
+                incomingItems = emptyList(),
+                incomingRemoved = listOf(WireLibraryRemoved("album", "X", 1500L)),
+                existingPresentKeys = setOf("album:X", "album:Y"),
+                prevItems = mapOf("album:X" to 1000L, "album:Y" to 2000L),
+                prevRemoved = emptyMap(),
+            )
+        assertEquals(listOf("album" to "X"), diff.keysToRemove)
+        assertNull(diff.items["album:X"])
+        assertEquals(2000L, diff.items["album:Y"])
+        assertEquals(1500L, diff.removed["album:X"])
+
+        // Same album: phone removed X@1500, computer added X@2000 -> keep X.
+        val newerAdd =
+            mergeSavedItems(
+                incomingItems = emptyList(),
+                incomingRemoved = listOf(WireLibraryRemoved("album", "X", 1500L)),
+                existingPresentKeys = setOf("album:X"),
+                prevItems = mapOf("album:X" to 2000L),
+                prevRemoved = emptyMap(),
+            )
+        assertTrue(newerAdd.keysToRemove.isEmpty())
+        assertEquals(2000L, newerAdd.items["album:X"])
+
+        // Same album exact-epoch tie: keep X added (integrity first).
+        val tie =
+            mergeSavedItems(
+                incomingItems = emptyList(),
+                incomingRemoved = listOf(WireLibraryRemoved("album", "X", 2000L)),
+                existingPresentKeys = setOf("album:X"),
+                prevItems = mapOf("album:X" to 2000L),
+                prevRemoved = emptyMap(),
+            )
+        assertTrue(tie.keysToRemove.isEmpty())
+        assertEquals(2000L, tie.items["album:X"])
+
+        // Brand-new add when local has no tombstone is always kept.
+        val fresh =
+            mergeSavedItems(
+                incomingItems = listOf(WireLibraryItem("album", "Z", "Z", null, null, 1000L)),
+                incomingRemoved = emptyList(),
+                existingPresentKeys = emptySet(),
+                prevItems = emptyMap(),
+                prevRemoved = emptyMap(),
+            )
+        assertEquals(listOf("Z"), fresh.itemsToAdd.map { it.id })
+        assertEquals(1000L, fresh.items["album:Z"])
+    }
+
+    @Test
+    fun equalEpochPlaylistTiesConvergeDeterministically() {
+        assertTrue(shouldApplyRemotePlaylist(0L, 0L, "", 1000L, 0L, "aaa"))
+        assertFalse(shouldApplyRemotePlaylist(2000L, 0L, "bbb", 1000L, 0L, "zzz"))
+        // Integrity: edit beats delete at exact same timestamp.
+        assertTrue(shouldApplyRemotePlaylist(0L, 1000L, "", 1000L, 0L, "aaa"))
+        assertFalse(shouldApplyRemotePlaylist(1000L, 0L, "aaa", 0L, 1000L, ""))
+        // Two deletes at same timestamp: no-op.
+        assertFalse(shouldApplyRemotePlaylist(0L, 1000L, "", 0L, 1000L, ""))
+        // Two edits at same timestamp: higher hash wins; equal hash no-op.
+        assertTrue(shouldApplyRemotePlaylist(1000L, 0L, "0001", 1000L, 0L, "0002"))
+        assertFalse(shouldApplyRemotePlaylist(1000L, 0L, "0002", 1000L, 0L, "0001"))
+        assertFalse(shouldApplyRemotePlaylist(1000L, 0L, "0002", 1000L, 0L, "0002"))
+    }
 }

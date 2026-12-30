@@ -140,6 +140,171 @@ internal fun trimLibraryTombstones(map: Map<String, Long>): Map<String, Long> {
         .associate { it.key to it.value }
 }
 
+internal data class SavedReconcileResult(
+    val items: Map<String, Long>,
+    val removed: Map<String, Long>,
+    val changedItems: Set<String>,
+    val changedRemoved: Set<String>,
+) {
+    val changed: Boolean get() = changedItems.isNotEmpty() || changedRemoved.isNotEmpty()
+}
+
+/**
+ * Reconcile local saved item keys against the ledger.
+ * Newly discovered items are always seeded with the current epoch (`now`), never `1`.
+ */
+internal fun reconcileSavedLedger(
+    presentKeys: Set<String>,
+    prevItems: Map<String, Long>,
+    prevRemoved: Map<String, Long>,
+    now: Long,
+): SavedReconcileResult {
+    val items = prevItems.toMutableMap()
+    val removed = prevRemoved.toMutableMap()
+    val changedItems = mutableSetOf<String>()
+    val changedRemoved = mutableSetOf<String>()
+    val epoch = now.coerceAtLeast(1L)
+
+    for (key in presentKeys) {
+        val oldRem = removed.remove(key)
+        if (oldRem != null) {
+            items[key] = maxOf(epoch, oldRem + 1L, 1L)
+            changedItems += key
+            changedRemoved += key
+        } else if (key !in items) {
+            items[key] = epoch
+            changedItems += key
+        }
+    }
+    val goneKeys = items.keys.filter { it !in presentKeys }
+    for (key in goneKeys) {
+        val oldSaved = items.remove(key) ?: continue
+        removed[key] = maxOf(epoch, oldSaved + 1L, 1L)
+        changedItems += key
+        changedRemoved += key
+    }
+    return SavedReconcileResult(
+        items = items,
+        removed = trimLibraryTombstones(removed),
+        changedItems = changedItems,
+        changedRemoved = changedRemoved,
+    )
+}
+
+internal data class SavedMergeOutcome(
+    val itemsToAdd: List<WireLibraryItem>,
+    val keysToRemove: List<Pair<String, String>>,
+    val items: Map<String, Long>,
+    val removed: Map<String, Long>,
+    val changedItems: Set<String>,
+    val changedRemoved: Set<String>,
+) {
+    val changed: Boolean get() = changedItems.isNotEmpty() || changedRemoved.isNotEmpty()
+}
+
+/**
+ * Integrity-first, then epoch merge rule for saved albums, artists, and playlists.
+ * Matches desktop `receive_library_items` in `devicelink/library.rs`.
+ *
+ * - Adds for items not tombstoned (or at/after their tombstone) are kept.
+ * - Removals only drop items in the library when strictly newer than the local save epoch.
+ */
+internal fun mergeSavedItems(
+    incomingItems: List<WireLibraryItem>,
+    incomingRemoved: List<WireLibraryRemoved>,
+    existingPresentKeys: Set<String>,
+    prevItems: Map<String, Long>,
+    prevRemoved: Map<String, Long>,
+): SavedMergeOutcome {
+    val items = prevItems.toMutableMap()
+    val removed = prevRemoved.toMutableMap()
+    val present = existingPresentKeys.toMutableSet()
+    val addedByKey = mutableMapOf<String, WireLibraryItem>()
+    val keysToRemove = linkedMapOf<String, Pair<String, String>>()
+    val changedItems = mutableSetOf<String>()
+    val changedRemoved = mutableSetOf<String>()
+
+    for (item in incomingItems) {
+        val key = libraryItemKey(item.kind, item.id)
+        val localRem = removed[key] ?: 0L
+        val localSaved = items[key] ?: 0L
+        val exists = key in present
+        val accept = (!exists && localRem == 0L) || exists || item.atMs >= localRem
+        if (accept) {
+            if (!exists) {
+                present += key
+                addedByKey[key] = item
+                keysToRemove.remove(key)
+            }
+            val nextTs = maxOf(localSaved, item.atMs)
+            if (items[key] != nextTs) {
+                items[key] = nextTs
+                changedItems += key
+            }
+            if (removed.remove(key) != null) {
+                changedRemoved += key
+            }
+        }
+    }
+
+    for (rem in incomingRemoved) {
+        val key = libraryItemKey(rem.kind, rem.id)
+        val localSaved = items[key] ?: 0L
+        val localRem = removed[key] ?: 0L
+        val exists = key in present
+        val applyRemove = if (exists || localSaved > 0L) rem.atMs > localSaved else true
+        if (applyRemove) {
+            if (exists) {
+                present -= key
+                if (addedByKey.remove(key) == null) {
+                    keysToRemove[key] = rem.kind to rem.id
+                }
+            }
+            if (items.remove(key) != null) {
+                changedItems += key
+            }
+            val nextTs = maxOf(localRem, rem.atMs)
+            if (removed[key] != nextTs) {
+                removed[key] = nextTs
+                changedRemoved += key
+            }
+        }
+    }
+
+    return SavedMergeOutcome(
+        itemsToAdd = addedByKey.values.toList(),
+        keysToRemove = keysToRemove.values.toList(),
+        items = items,
+        removed = trimLibraryTombstones(removed),
+        changedItems = changedItems,
+        changedRemoved = changedRemoved,
+    )
+}
+
+/**
+ * Integrity-first, then epoch conflict rule for local playlists.
+ * Matches desktop `should_apply_remote_playlist` in `devicelink/library.rs`.
+ */
+internal fun shouldApplyRemotePlaylist(
+    localUpdatedMs: Long,
+    localDeletedMs: Long,
+    localHash: String,
+    remoteUpdatedMs: Long,
+    remoteDeletedMs: Long,
+    remoteHash: String,
+): Boolean {
+    val remoteTs = maxOf(remoteUpdatedMs, remoteDeletedMs)
+    if (remoteTs <= 0L) return false
+    val localTs = maxOf(localUpdatedMs, localDeletedMs)
+    if (localTs == 0L || remoteTs > localTs) return true
+    if (remoteTs < localTs) return false
+    val remoteDel = remoteDeletedMs > remoteUpdatedMs
+    val localDel = localDeletedMs > localUpdatedMs
+    if (remoteDel != localDel) return !remoteDel
+    if (remoteDel) return false
+    return remoteHash > localHash
+}
+
 @OptIn(ExperimentalTime::class)
 internal fun LocalDateTime?.toEpochMsOr(fallback: Long): Long =
     this?.let {
