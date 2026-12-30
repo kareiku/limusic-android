@@ -574,9 +574,9 @@ internal class LinkSync(
         val relayMsgs =
             libraryLock.withLock {
                 val (ledger, _) = reconcileLibrary(nowMs())
-                val likedAlbums = local.getAllLikedAlbums().associateBy { canonicalLibraryId("album", it.browseId) }
-                val followedArtists = local.getAllFollowedArtists().associateBy { canonicalLibraryId("artist", it.channelId) }
-                val likedPlaylists = local.getAllLikedPlaylists().associateBy { canonicalLibraryId("playlist", it.id) }
+                val likedAlbums = local.getAllLikedAlbums().groupBy { canonicalLibraryId("album", it.browseId) }
+                val followedArtists = local.getAllFollowedArtists().groupBy { canonicalLibraryId("artist", it.channelId) }
+                val likedPlaylists = local.getAllLikedPlaylists().groupBy { canonicalLibraryId("playlist", it.id) }
                 val existingPresent =
                     buildSet {
                         likedAlbums.keys.forEach { add("album:$it") }
@@ -617,9 +617,9 @@ internal class LinkSync(
                 }
                 outcome.keysToRemove.forEach { (kind, id) ->
                     when (kind) {
-                        "album" -> likedAlbums[id]?.let { local.updateAlbumLiked(0, it.browseId) }
-                        "artist" -> followedArtists[id]?.let { local.updateFollowed(0, it.channelId) }
-                        "playlist" -> likedPlaylists[id]?.let { local.updatePlaylistLiked(0, it.id) }
+                        "album" -> likedAlbums[id]?.forEach { local.updateAlbumLiked(0, it.browseId) }
+                        "artist" -> followedArtists[id]?.forEach { local.updateFollowed(0, it.channelId) }
+                        "playlist" -> likedPlaylists[id]?.forEach { local.updatePlaylistLiked(0, it.id) }
                     }
                 }
                 if (outcome.changed) {
