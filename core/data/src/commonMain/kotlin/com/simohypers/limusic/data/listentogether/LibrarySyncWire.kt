@@ -1,5 +1,6 @@
 package com.simohypers.limusic.data.listentogether
 
+import com.simohypers.limusic.common.isLocalSong
 import com.simohypers.limusic.domain.data.entities.AlbumEntity
 import com.simohypers.limusic.domain.data.entities.ArtistEntity
 import com.simohypers.limusic.domain.data.entities.PlaylistEntity
@@ -304,6 +305,15 @@ internal fun shouldApplyRemotePlaylist(
     if (remoteDel) return false
     return remoteHash > localHash
 }
+
+/**
+ * Combine incoming shareable playlist video IDs with any local-file tracks already in the
+ * playlist, dropping any `LOCAL:` id from remote and appending local tracks at the end.
+ */
+internal fun mergePlaylistTracksPreservingLocal(
+    remoteVideoIds: List<String>,
+    existingSongIds: List<String>,
+): List<String> = remoteVideoIds.filterNot { it.isLocalSong() } + existingSongIds.filter { it.isLocalSong() }
 
 @OptIn(ExperimentalTime::class)
 internal fun LocalDateTime?.toEpochMsOr(fallback: Long): Long =

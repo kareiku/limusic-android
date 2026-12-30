@@ -7,6 +7,7 @@ import androidx.room.RawQuery
 import androidx.room.RoomRawQuery
 import androidx.room.Transaction
 import androidx.room.Update
+import com.simohypers.limusic.common.isLocalSong
 import com.simohypers.limusic.domain.data.entities.AlbumEntity
 import com.simohypers.limusic.domain.data.entities.ArtistEntity
 import com.simohypers.limusic.domain.data.entities.ArtistMotionEntity
@@ -961,11 +962,15 @@ interface DatabaseDao {
         playlistId: Long,
         title: String,
         videoIds: List<String>,
+        thumbnail: String?,
     ) {
+        val current = getLocalPlaylist(playlistId)
+        val localPairs = getAllPlaylistPairSongByPosition(playlistId).filter { it.songId.isLocalSong() }
+        val shareable = videoIds.filterNot { it.isLocalSong() }
         updateLocalPlaylistTitle(title = title, id = playlistId)
         deleteAllPairsForLocalPlaylist(playlistId)
         val addedAt = now()
-        videoIds.forEachIndexed { index, videoId ->
+        shareable.forEachIndexed { index, videoId ->
             insertPairSongLocalPlaylist(
                 PairSongLocalPlaylist(
                     playlistId = playlistId,
@@ -974,6 +979,20 @@ interface DatabaseDao {
                     inPlaylist = addedAt,
                 ),
             )
+        }
+        localPairs.forEachIndexed { index, pair ->
+            insertPairSongLocalPlaylist(
+                PairSongLocalPlaylist(
+                    playlistId = playlistId,
+                    songId = pair.songId,
+                    position = shareable.size + index,
+                    inPlaylist = pair.inPlaylist,
+                ),
+            )
+        }
+        updateLocalPlaylistTracks(tracks = shareable + localPairs.map { it.songId }, id = playlistId)
+        if (current?.thumbnail.isNullOrBlank() && !thumbnail.isNullOrBlank()) {
+            updateLocalPlaylistThumbnail(thumbnail = thumbnail, id = playlistId)
         }
     }
 

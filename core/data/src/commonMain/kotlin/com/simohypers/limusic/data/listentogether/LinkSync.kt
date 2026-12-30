@@ -710,18 +710,20 @@ internal class LinkSync(
                     } else {
                         // Insert song rows first to satisfy pair_song_local_playlist FK constraint.
                         if (songs.isNotEmpty()) local.insertSongs(songs)
+                        val thumb = songs.firstOrNull { !it.thumbnails.isNullOrBlank() }?.thumbnails
                         val existingId = localMeta.localId?.takeIf { local.getLocalPlaylist(it) != null }
                         val localId =
                             if (existingId != null) {
-                                local.replaceLocalPlaylistTracks(existingId, finalTitle, videoIds)
+                                local.replaceLocalPlaylistTracks(existingId, finalTitle, videoIds, thumb)
                                 existingId
                             } else {
                                 val created =
                                     local.insertLocalPlaylistWithTracks(
                                         LocalPlaylistEntity(
                                             title = finalTitle,
-                                            thumbnail = songs.firstOrNull()?.thumbnails,
+                                            thumbnail = thumb,
                                             inLibrary = epochMillisToLocalDateTime(updatedAtMs.coerceAtLeast(1L)),
+                                            tracks = videoIds,
                                         ),
                                         videoIds,
                                     )

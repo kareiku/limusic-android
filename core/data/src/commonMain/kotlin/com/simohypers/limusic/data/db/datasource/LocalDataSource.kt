@@ -623,7 +623,8 @@ internal class LocalDataSource(
         playlistId: Long,
         title: String,
         videoIds: List<String>,
-    ) = databaseDao.replaceLocalPlaylistTracks(playlistId, title, videoIds)
+        thumbnail: String?,
+    ) = databaseDao.replaceLocalPlaylistTracks(playlistId, title, videoIds, thumbnail)
 
     suspend fun shiftPositionsForward(
         playlistId: Long,

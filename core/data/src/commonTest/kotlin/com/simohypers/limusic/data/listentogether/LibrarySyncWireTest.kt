@@ -233,4 +233,14 @@ class LibrarySyncWireTest {
         assertFalse(shouldApplyRemotePlaylist(1000L, 0L, "0002", 1000L, 0L, "0001"))
         assertFalse(shouldApplyRemotePlaylist(1000L, 0L, "0002", 1000L, 0L, "0002"))
     }
+
+    @Test
+    fun mergePlaylistTracksPreservesLocalAndStripsRemoteLocal() {
+        val merged =
+            mergePlaylistTracksPreservingLocal(
+                remoteVideoIds = listOf("vid_a", "LOCAL:/remote/evil.mp3", "vid_b"),
+                existingSongIds = listOf("vid_old", "LOCAL:/phone/a.mp3", "LOCAL:/phone/b.mp3"),
+            )
+        assertEquals(listOf("vid_a", "vid_b", "LOCAL:/phone/a.mp3", "LOCAL:/phone/b.mp3"), merged)
+    }
 }
