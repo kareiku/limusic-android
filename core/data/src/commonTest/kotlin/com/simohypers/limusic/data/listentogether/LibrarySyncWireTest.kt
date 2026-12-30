@@ -267,4 +267,26 @@ class LibrarySyncWireTest {
         assertEquals(withDesc.hash, decoded.hash)
         assertTrue(decoded.hash != libraryPlaylistHash("Road trip", "", listOf("vid_1")))
     }
+
+    @Test
+    fun deviceSyncIsDisjointFromGoogleAccountItemsAndSpecialPlaylists() {
+        assertFalse(isSyncablePlaylistId("LM"))
+        assertFalse(isSyncablePlaylistId("VLLM"))
+        assertFalse(isSyncablePlaylistId("RDAMVMabc"))
+        assertTrue(isSyncablePlaylistId("VLPL123"))
+        assertTrue(isSyncablePlaylistId("PL123"))
+
+        val unsynced = setOf("album:LOCAL_1")
+        val ledger = mapOf("album:PROMOTED_1" to 1000L)
+        assertFalse(shouldIncludeInDeviceLibrary("album:GOOGLE_ONLY", unsynced, ledger))
+        assertTrue(shouldIncludeInDeviceLibrary("album:LOCAL_1", unsynced, ledger))
+        assertTrue(shouldIncludeInDeviceLibrary("album:PROMOTED_1", unsynced, ledger))
+
+        // Signed in: pure Google-account rows are never modified by remote removal.
+        assertFalse(shouldModifyRoomOnRemoteRemove("album:GOOGLE_ONLY", true, unsynced, ledger))
+        assertTrue(shouldModifyRoomOnRemoteRemove("album:LOCAL_1", true, unsynced, ledger))
+        assertTrue(shouldModifyRoomOnRemoteRemove("album:PROMOTED_1", true, unsynced, ledger))
+        // Signed out: all Room rows are device-local.
+        assertTrue(shouldModifyRoomOnRemoteRemove("album:GOOGLE_ONLY", false, unsynced, ledger))
+    }
 }

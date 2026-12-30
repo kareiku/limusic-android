@@ -1,6 +1,7 @@
 package com.simohypers.limusic.data.listentogether
 
 import com.simohypers.limusic.data.db.datasource.LocalDataSource
+import com.simohypers.limusic.data.repository.LibrarySync
 import com.simohypers.limusic.domain.data.entities.LocalPlaylistEntity
 import com.simohypers.limusic.domain.data.entities.SearchHistory
 import com.simohypers.limusic.domain.extension.epochMillisToLocalDateTime
@@ -56,6 +57,7 @@ internal class LinkSync(
     private val session: DeviceLinkSession,
     private val dataStore: DataStoreManager,
     private val local: LocalDataSource,
+    private val librarySync: LibrarySync,
     private val scope: CoroutineScope,
 ) {
     @Serializable
@@ -194,6 +196,7 @@ internal class LinkSync(
                 local.likedPlaylistIdsFlow().distinctUntilChanged().drop(1),
                 local.localPlaylistsSyncFlow().distinctUntilChanged().drop(1),
                 local.localPlaylistPairsSyncFlow().distinctUntilChanged().drop(1),
+                librarySync.keys().distinctUntilChanged().drop(1),
             ).collect {
                 reconcileAndQueueLibrary()
             }
@@ -376,24 +379,30 @@ internal class LinkSync(
 
     private suspend fun reconcileLibrary(now: Long): LibraryReconcileDelta {
         val ledger = loadLibraryLedger()
+        val unsyncedKeys = librarySync.currentKeys()
         val playlists = ledger.playlists.toMutableMap()
         val changedPlaylists = mutableSetOf<String>()
+        var ledgerOnlyChanged = false
 
         val presentKeys = mutableSetOf<String>()
         for (alb in local.getAllLikedAlbums()) {
             val canon = canonicalLibraryId("album", alb.browseId)
             if (!isValidLibraryId(canon)) continue
-            presentKeys += libraryItemKey("album", alb.browseId)
+            val key = libraryItemKey("album", alb.browseId)
+            if (shouldIncludeInDeviceLibrary(key, unsyncedKeys, ledger.items)) presentKeys += key
         }
         for (art in local.getAllFollowedArtists()) {
             val canon = canonicalLibraryId("artist", art.channelId)
             if (!isValidLibraryId(canon)) continue
-            presentKeys += libraryItemKey("artist", art.channelId)
+            val key = libraryItemKey("artist", art.channelId)
+            if (shouldIncludeInDeviceLibrary(key, unsyncedKeys, ledger.items)) presentKeys += key
         }
         for (pl in local.getAllLikedPlaylists()) {
+            if (!isSyncablePlaylistId(pl.id)) continue
             val canon = canonicalLibraryId("playlist", pl.id)
             if (!isValidLibraryId(canon)) continue
-            presentKeys += libraryItemKey("playlist", pl.id)
+            val key = libraryItemKey("playlist", pl.id)
+            if (shouldIncludeInDeviceLibrary(key, unsyncedKeys, ledger.items)) presentKeys += key
         }
         val savedRes = reconcileSavedLedger(presentKeys, ledger.items, ledger.removed, now)
 
@@ -424,9 +433,16 @@ internal class LinkSync(
         }
         for ((sid, meta) in playlists.toMap()) {
             if (meta.localId != null && sid !in seenSyncIds) {
-                val prev = maxOf(meta.updatedAtMs, meta.deletedAtMs)
-                playlists[sid] = meta.copy(localId = null, deletedAtMs = maxOf(now, prev + 1L, 1L), hash = "", description = "")
-                changedPlaylists += sid
+                if (local.getLocalPlaylist(meta.localId) != null) {
+                    // Moved to YouTube Music (youtubePlaylistId != null): untrack locally
+                    // without emitting a delete tombstone that would wipe Desktop's copy.
+                    playlists.remove(sid)
+                    ledgerOnlyChanged = true
+                } else {
+                    val prev = maxOf(meta.updatedAtMs, meta.deletedAtMs)
+                    playlists[sid] = meta.copy(localId = null, deletedAtMs = maxOf(now, prev + 1L, 1L), hash = "", description = "")
+                    changedPlaylists += sid
+                }
             }
         }
 
@@ -438,7 +454,7 @@ internal class LinkSync(
                 changedRemoved = savedRes.changedRemoved,
                 changedPlaylists = changedPlaylists,
             )
-        if (delta.changed) saveLibraryLedger(updated)
+        if (delta.changed || ledgerOnlyChanged) saveLibraryLedger(updated)
         return delta
     }
 
@@ -447,11 +463,13 @@ internal class LinkSync(
         onlyItems: Set<String>? = null,
         onlyRemoved: Set<String>? = null,
     ): List<JsonObject> {
+        val unsyncedKeys = librarySync.currentKeys()
         val wireItems = mutableListOf<WireLibraryItem>()
         for (alb in local.getAllLikedAlbums()) {
             val canon = canonicalLibraryId("album", alb.browseId)
             if (!isValidLibraryId(canon)) continue
             val key = libraryItemKey("album", alb.browseId)
+            if (!shouldIncludeInDeviceLibrary(key, unsyncedKeys, ledger.items)) continue
             if (onlyItems != null && key !in onlyItems) continue
             wireItems +=
                 WireLibraryItem(
@@ -467,6 +485,7 @@ internal class LinkSync(
             val canon = canonicalLibraryId("artist", art.channelId)
             if (!isValidLibraryId(canon)) continue
             val key = libraryItemKey("artist", art.channelId)
+            if (!shouldIncludeInDeviceLibrary(key, unsyncedKeys, ledger.items)) continue
             if (onlyItems != null && key !in onlyItems) continue
             wireItems +=
                 WireLibraryItem(
@@ -479,9 +498,11 @@ internal class LinkSync(
                 )
         }
         for (pl in local.getAllLikedPlaylists()) {
+            if (!isSyncablePlaylistId(pl.id)) continue
             val canon = canonicalLibraryId("playlist", pl.id)
             if (!isValidLibraryId(canon)) continue
             val key = libraryItemKey("playlist", pl.id)
+            if (!shouldIncludeInDeviceLibrary(key, unsyncedKeys, ledger.items)) continue
             if (onlyItems != null && key !in onlyItems) continue
             wireItems +=
                 WireLibraryItem(
@@ -643,20 +664,39 @@ internal class LinkSync(
         val relayMsgs =
             libraryLock.withLock {
                 val ledger = reconcileLibrary(nowMs()).ledger
+                val loggedIn = librarySync.loggedIn()
+                val unsyncedKeys = librarySync.currentKeys()
                 val likedAlbums = local.getAllLikedAlbums().groupBy { canonicalLibraryId("album", it.browseId) }
                 val followedArtists = local.getAllFollowedArtists().groupBy { canonicalLibraryId("artist", it.channelId) }
-                val likedPlaylists = local.getAllLikedPlaylists().groupBy { canonicalLibraryId("playlist", it.id) }
+                val likedPlaylists =
+                    local.getAllLikedPlaylists()
+                        .filter { isSyncablePlaylistId(it.id) }
+                        .groupBy { canonicalLibraryId("playlist", it.id) }
                 val existingPresent =
                     buildSet {
                         likedAlbums.keys.forEach { add("album:$it") }
                         followedArtists.keys.forEach { add("artist:$it") }
                         likedPlaylists.keys.forEach { add("playlist:$it") }
                     }
-                val incomingItems = (a["items"] as? JsonArray).orEmpty().mapNotNull(::parseLibraryItem)
-                val incomingRemoved = (a["removed"] as? JsonArray).orEmpty().mapNotNull(::parseLibraryRemoved)
+                val googleOwnedPresent =
+                    existingPresent.filterTo(mutableSetOf()) { key ->
+                        loggedIn && !shouldModifyRoomOnRemoteRemove(key, loggedIn, unsyncedKeys, ledger.items)
+                    }
+                val incomingItems =
+                    (a["items"] as? JsonArray)
+                        .orEmpty()
+                        .mapNotNull(::parseLibraryItem)
+                        .filter { it.kind != "playlist" || isSyncablePlaylistId(it.id) }
+                val incomingRemoved =
+                    (a["removed"] as? JsonArray)
+                        .orEmpty()
+                        .mapNotNull(::parseLibraryRemoved)
+                        .filter { it.kind != "playlist" || isSyncablePlaylistId(it.id) }
                 val outcome = mergeSavedItems(incomingItems, incomingRemoved, existingPresent, ledger.items, ledger.removed)
 
                 outcome.itemsToAdd.forEach { item ->
+                    val key = libraryItemKey(item.kind, item.id)
+                    if (key in googleOwnedPresent) return@forEach
                     when (item.kind) {
                         "album" -> {
                             val existing = local.getAlbum(item.id)
@@ -683,8 +723,13 @@ internal class LinkSync(
                             }
                         }
                     }
+                    // Keep synced items visible in signed-in Library UI and immune to YouTube mirroring.
+                    librarySync.mark(key, true)
                 }
                 outcome.keysToRemove.forEach { (kind, id) ->
+                    val key = libraryItemKey(kind, id)
+                    librarySync.mark(key, false)
+                    if (!shouldModifyRoomOnRemoteRemove(key, loggedIn, unsyncedKeys, ledger.items)) return@forEach
                     when (kind) {
                         "album" -> likedAlbums[id]?.forEach { local.updateAlbumLiked(0, it.browseId) }
                         "artist" -> followedArtists[id]?.forEach { local.updateFollowed(0, it.channelId) }

@@ -31,6 +31,8 @@ internal class LibrarySync(
 
     suspend fun isUnsynced(key: String) = mutex.withLock { read() }.contains(key)
 
+    suspend fun currentKeys(): Set<String> = mutex.withLock { read() }
+
     suspend fun mark(
         key: String,
         unsynced: Boolean,

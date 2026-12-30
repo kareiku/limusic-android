@@ -80,6 +80,7 @@ val listenTogetherModule =
                 session = get(),
                 dataStore = get(),
                 local = get(),
+                librarySync = get(),
                 scope = get<CoroutineScope>(named(Config.SERVICE_SCOPE)),
             ).also { it.start() }
         }

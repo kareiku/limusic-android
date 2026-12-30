@@ -7,6 +7,7 @@ import com.simohypers.limusic.domain.data.entities.PlaylistEntity
 import com.simohypers.limusic.domain.data.entities.SongEntity
 import com.simohypers.limusic.domain.extension.epochMillisToLocalDateTime
 import com.simohypers.limusic.domain.utils.MusicVideoType
+import com.simohypers.limusic.domain.utils.isRadioPlaylistId
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
@@ -78,6 +79,24 @@ internal data class WireLibraryRemoved(
 )
 
 internal fun isSavableKind(kind: String): Boolean = kind == "album" || kind == "artist" || kind == "playlist"
+
+/** Excludes YouTube auto-playlists (`LM` Liked Music and radio mixes) from device-local sync. */
+internal fun isSyncablePlaylistId(rawId: String): Boolean = canonicalLibraryId("playlist", rawId) != "LM" && !rawId.isRadioPlaylistId()
+
+/** Only device-local items (unsynced or already tracked by the ledger) leave this phone. */
+internal fun shouldIncludeInDeviceLibrary(
+    key: String,
+    unsyncedKeys: Set<String>,
+    ledgerItems: Map<String, Long>,
+): Boolean = key in unsyncedKeys || key in ledgerItems
+
+/** Never modify pure Google-account Room rows when a peer removes a device-local item. */
+internal fun shouldModifyRoomOnRemoteRemove(
+    key: String,
+    loggedIn: Boolean,
+    unsyncedKeys: Set<String>,
+    ledgerItems: Map<String, Long>,
+): Boolean = !loggedIn || key in unsyncedKeys || key in ledgerItems
 
 internal fun canonicalLibraryId(
     kind: String,

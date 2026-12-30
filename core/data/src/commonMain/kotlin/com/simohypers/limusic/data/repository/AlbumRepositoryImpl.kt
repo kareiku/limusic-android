@@ -68,6 +68,10 @@ internal class AlbumRepositoryImpl(
                 librarySync.mark(key, likeStatus == 1)
                 return@withContext true
             }
+            if (likeStatus == 0 && librarySync.isUnsynced(key)) {
+                librarySync.mark(key, false)
+                return@withContext true
+            }
             val written =
                 album?.audioPlaylistId?.takeIf { it.isNotEmpty() }?.let { playlistId ->
                     withContext(Dispatchers.IO) { youTube.likePlaylist(playlistId, likeStatus == 1) }

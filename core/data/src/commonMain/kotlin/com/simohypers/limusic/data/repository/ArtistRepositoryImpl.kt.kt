@@ -89,6 +89,11 @@ internal class ArtistRepositoryImpl(
             localDataSource.updateFollowed(followedStatus, channelId)
             val key = LibrarySync.artist(channelId)
             if (librarySync.loggedIn()) {
+                if (followedStatus == 0 && librarySync.isUnsynced(key)) {
+                    librarySync.mark(key, false)
+                    dropFollowData(channelId)
+                    return@withContext true
+                }
                 // The subscribe button's channel is not always the browseId, and unsubscribing
                 // the browseId is refused, so the artist page is asked when the caller has no id.
                 val target =

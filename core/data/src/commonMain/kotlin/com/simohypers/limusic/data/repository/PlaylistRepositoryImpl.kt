@@ -142,6 +142,10 @@ internal class PlaylistRepositoryImpl(
                 librarySync.mark(key, likeStatus == 1)
                 return@withContext true
             }
+            if (likeStatus == 0 && librarySync.isUnsynced(key)) {
+                librarySync.mark(key, false)
+                return@withContext true
+            }
             val written = withContext(Dispatchers.IO) { youTube.likePlaylist(playlistId, likeStatus == 1) }
             if (written.isFailure) {
                 Logger.w("PlaylistRepositoryImpl", "Playlist save on YouTube failed: ${written.exceptionOrNull()?.message}")
