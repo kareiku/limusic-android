@@ -282,11 +282,11 @@ class LibrarySyncWireTest {
         assertTrue(shouldIncludeInDeviceLibrary("album:LOCAL_1", unsynced, ledger))
         assertTrue(shouldIncludeInDeviceLibrary("album:PROMOTED_1", unsynced, ledger))
 
-        // Signed in: pure Google-account rows are never modified by remote removal.
-        assertFalse(shouldModifyRoomOnRemoteRemove("album:GOOGLE_ONLY", true, unsynced, ledger))
-        assertTrue(shouldModifyRoomOnRemoteRemove("album:LOCAL_1", true, unsynced, ledger))
-        assertTrue(shouldModifyRoomOnRemoteRemove("album:PROMOTED_1", true, unsynced, ledger))
+        // Signed in: pure Google-account rows (even if previously seen in ledger) are never modified.
+        assertFalse(shouldModifyRoomOnRemoteRemove("album:GOOGLE_ONLY", true, unsynced))
+        assertTrue(shouldModifyRoomOnRemoteRemove("album:LOCAL_1", true, unsynced))
+        assertFalse(shouldModifyRoomOnRemoteRemove("album:PROMOTED_1", true, unsynced))
         // Signed out: all Room rows are device-local.
-        assertTrue(shouldModifyRoomOnRemoteRemove("album:GOOGLE_ONLY", false, unsynced, ledger))
+        assertTrue(shouldModifyRoomOnRemoteRemove("album:GOOGLE_ONLY", false, unsynced))
     }
 }

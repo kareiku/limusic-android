@@ -95,8 +95,7 @@ internal fun shouldModifyRoomOnRemoteRemove(
     key: String,
     loggedIn: Boolean,
     unsyncedKeys: Set<String>,
-    ledgerItems: Map<String, Long>,
-): Boolean = !loggedIn || key in unsyncedKeys || key in ledgerItems
+): Boolean = !loggedIn || key in unsyncedKeys
 
 internal fun canonicalLibraryId(
     kind: String,
