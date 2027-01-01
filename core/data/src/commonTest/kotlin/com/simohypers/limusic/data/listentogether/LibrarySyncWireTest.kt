@@ -148,10 +148,7 @@ class LibrarySyncWireTest {
                 metaUpdatedAtMs = 2000L,
                 metaHash = playlistMetaHash("Road trip", "Weekend drive"),
                 description = "Weekend drive",
-                orderUpdatedAtMs = 2000L,
-                order = listOf("vid_1"),
-                orderHash = playlistOrderHash(listOf("vid_1")),
-                tracks = mapOf("vid_1" to 2000L),
+                tracks = mapOf("vid_1" to LibraryTrackMeta(addedAtMs = 2000L, pos = "V", posUpdatedAtMs = 2000L)),
             )
         val encoded = parser.encodeToString(LibraryPlaylistMeta.serializer(), withDesc)
         val decoded = parser.decodeFromString(LibraryPlaylistMeta.serializer(), encoded)
@@ -165,13 +162,14 @@ class LibrarySyncWireTest {
     fun desktopSongBySongPlaylistWireShapeParses() {
         val msg =
             Json.parseToJsonElement(
-                """{"kind":"sync_library_playlist","sync_id":"pl-1","title":"Road trip","description":"Weekend","meta_updated_at_ms":1000,"order_updated_at_ms":1000,"order":["dQw4w9WgXcQ"],"updated_at_ms":1500,"deleted_at_ms":0,"chunk":0,"chunks":1,"tracks":[{"at_ms":1000,"song":{"id":"dQw4w9WgXcQ","title":"Song","artists":[{"name":"One","id":"UCone"}],"album":{"name":"Album","id":"MPREb_x"},"duration_s":213,"thumbnail":"https://lh3.googleusercontent.com/a","video":false}}],"removed_tracks":[{"id":"vid_old","at_ms":1500}]}""",
+                """{"kind":"sync_library_playlist","sync_id":"pl-1","title":"Road trip","description":"Weekend","meta_updated_at_ms":1000,"updated_at_ms":1500,"deleted_at_ms":0,"chunk":0,"chunks":1,"tracks":[{"at_ms":1000,"pos":"V","pos_at_ms":1200,"song":{"id":"dQw4w9WgXcQ","title":"Song","artists":[{"name":"One","id":"UCone"}],"album":{"name":"Album","id":"MPREb_x"},"duration_s":213,"thumbnail":"https://lh3.googleusercontent.com/a","video":false}}],"removed_tracks":[{"id":"vid_old","at_ms":1500}]}""",
             ).jsonObject
         val tracks = parsePlaylistTrackEntries((msg["tracks"] as JsonArray).toList())
         assertEquals(1, tracks.size)
         assertEquals("dQw4w9WgXcQ", tracks[0].videoId)
         assertEquals(1000L, tracks[0].atMs)
-        assertEquals(listOf("dQw4w9WgXcQ"), parsePlaylistOrder(msg))
+        assertEquals("V", tracks[0].pos)
+        assertEquals(1200L, tracks[0].posAtMs)
         assertEquals(listOf(WirePlaylistRemovedTrack("vid_old", 1500L)), parsePlaylistRemovedTracks(msg))
     }
 
@@ -263,78 +261,81 @@ class LibrarySyncWireTest {
     @Test
     fun playlistConcurrentAddsRenameRemoveReorderAndDeleteResurrect() {
         val base = 1_765_200_000_000L
+        val initKeys = fracKeysN(null, null, 2)
         val s12 =
             LibraryPlaylistMeta(
                 localId = 1L,
                 metaUpdatedAtMs = base,
                 metaHash = playlistMetaHash("Shared", ""),
                 description = "",
-                orderUpdatedAtMs = base,
-                order = listOf("S1", "S2"),
-                orderHash = playlistOrderHash(listOf("S1", "S2")),
-                tracks = mapOf("S1" to base, "S2" to base),
+                tracks =
+                    mapOf(
+                        "S1" to LibraryTrackMeta(base, initKeys[0], base),
+                        "S2" to LibraryTrackMeta(base, initKeys[1], base),
+                    ),
             )
         fun incomingOf(m: LibraryPlaylistMeta) =
             IncomingPlaylistState(
                 metaUpdatedAtMs = m.metaUpdatedAtMs,
                 metaHash = m.metaHash,
                 description = m.description,
-                orderUpdatedAtMs = m.orderUpdatedAtMs,
-                order = m.order,
-                orderHash = m.orderHash,
-                tracks = m.tracks.entries.map { it.key to it.value },
+                tracks = m.tracks.entries.map { IncomingTrackEntry(it.key, it.value.addedAtMs, it.value.pos, it.value.posUpdatedAtMs) },
                 removedTracks = m.removedTracks.entries.map { WirePlaylistRemovedTrack(it.key, it.value) },
                 deletedAtMs = m.deletedAtMs,
             )
 
         // 1. Concurrent offline adds: Phone +S3@T1, Desktop +S4@T2 -> both kept!
-        val phoneAdd = s12.copy(tracks = s12.tracks + ("S3" to base + 1000L))
-        val desktopAdd = s12.copy(tracks = s12.tracks + ("S4" to base + 2000L))
+        val kS3 = fracBetween(initKeys[1], null)
+        val kS4 = fracBetween(kS3, null)
+        val phoneAdd = s12.copy(tracks = s12.tracks + ("S3" to LibraryTrackMeta(base + 1000L, kS3, base + 1000L)))
+        val desktopAdd = s12.copy(tracks = s12.tracks + ("S4" to LibraryTrackMeta(base + 2000L, kS4, base + 2000L)))
         val m1 = mergePlaylistState(desktopAdd, incomingOf(phoneAdd)).meta
         val m2 = mergePlaylistState(phoneAdd, incomingOf(desktopAdd)).meta
         assertEquals(m1.tracks, m2.tracks)
-        assertEquals(listOf("S1", "S2", "S3", "S4"), resolvePlaylistOrder(m1.order, m1.tracks))
+        assertEquals(listOf("S1", "S2", "S3", "S4"), resolvePlaylistOrder(m1.tracks))
 
         // 2. Rename@T4 + add S5@T3 -> new title/desc AND S5 kept!
+        val kS5 = fracBetween(kS4, null)
         val phoneRename =
             m1.copy(
                 metaUpdatedAtMs = base + 4000L,
                 metaHash = playlistMetaHash("Renamed", "New Desc"),
                 description = "New Desc",
             )
-        val desktopAddS5 = m1.copy(tracks = m1.tracks + ("S5" to base + 3000L))
+        val desktopAddS5 = m1.copy(tracks = m1.tracks + ("S5" to LibraryTrackMeta(base + 3000L, kS5, base + 3000L)))
         val r1 = mergePlaylistState(desktopAddS5, incomingOf(phoneRename))
         assertTrue(r1.applyMeta)
         assertEquals("New Desc", r1.meta.description)
         assertTrue("S5" in r1.meta.tracks)
 
         // 3. Remove S1@T5 + add S6@T6 -> S1 gone, S6 kept!
+        val kS6 = fracBetween(kS5, null)
         val phoneRmS1 = r1.meta.copy(tracks = r1.meta.tracks - "S1", removedTracks = mapOf("S1" to base + 5000L))
-        val desktopAddS6 = r1.meta.copy(tracks = r1.meta.tracks + ("S6" to base + 6000L))
+        val desktopAddS6 = r1.meta.copy(tracks = r1.meta.tracks + ("S6" to LibraryTrackMeta(base + 6000L, kS6, base + 6000L)))
         val r2 = mergePlaylistState(desktopAddS6, incomingOf(phoneRmS1)).meta
         assertFalse("S1" in r2.tracks)
         assertTrue("S6" in r2.tracks)
 
-        // 4. Explicit reorder@T7 + append S7@T8 -> reorder preserved AND S7 appended!
-        val newOrder = listOf("S3", "S2", "S4", "S5", "S6")
+        // 4. Move S3 before S2@T7 + append S7@T8 -> move preserved AND S7 appended!
+        val movedS3Pos = fracBetween(null, initKeys[1])
+        val kS7 = fracBetween(kS6, null)
         val phoneReorder =
             r2.copy(
-                orderUpdatedAtMs = base + 7000L,
-                order = newOrder,
-                orderHash = playlistOrderHash(newOrder),
+                tracks = r2.tracks + ("S3" to r2.tracks["S3"]!!.copy(pos = movedS3Pos, posUpdatedAtMs = base + 7000L)),
             )
-        val desktopAddS7 = r2.copy(tracks = r2.tracks + ("S7" to base + 8000L))
+        val desktopAddS7 = r2.copy(tracks = r2.tracks + ("S7" to LibraryTrackMeta(base + 8000L, kS7, base + 8000L)))
         val r3 = mergePlaylistState(desktopAddS7, incomingOf(phoneReorder)).meta
-        assertEquals(listOf("S3", "S2", "S4", "S5", "S6", "S7"), resolvePlaylistOrder(r3.order, r3.tracks))
+        assertEquals(listOf("S3", "S2", "S4", "S5", "S6", "S7"), resolvePlaylistOrder(r3.tracks))
 
         // 5. Delete@T9 vs add S8@T10 -> alive with S8; delete@T11 > T10 -> deleted!
-        val phoneDel = r3.copy(localId = null, tracks = emptyMap(), order = emptyList(), orderHash = "", deletedAtMs = base + 9000L)
-        val desktopAddS8 = r3.copy(tracks = r3.tracks + ("S8" to base + 10_000L))
+        val kS8 = fracBetween(kS7, null)
+        val phoneDel = r3.copy(localId = null, tracks = emptyMap(), deletedAtMs = base + 9000L)
+        val desktopAddS8 = r3.copy(tracks = r3.tracks + ("S8" to LibraryTrackMeta(base + 10_000L, kS8, base + 10_000L)))
         val alive = mergePlaylistState(phoneDel, incomingOf(desktopAddS8)).meta
         assertTrue(isPlaylistAlive(alive))
         assertTrue("S8" in alive.tracks)
 
-        val phoneDel2 = alive.copy(localId = null, tracks = emptyMap(), order = emptyList(), orderHash = "", deletedAtMs = base + 11_000L)
+        val phoneDel2 = alive.copy(localId = null, tracks = emptyMap(), deletedAtMs = base + 11_000L)
         val dead = mergePlaylistState(alive, incomingOf(phoneDel2)).meta
         assertFalse(isPlaylistAlive(dead))
 
@@ -344,13 +345,10 @@ class LibrarySyncWireTest {
                 localId = 1L,
                 metaUpdatedAtMs = 1000L,
                 metaHash = playlistMetaHash("T", ""),
-                orderUpdatedAtMs = 1000L,
-                order = listOf("S1"),
-                orderHash = playlistOrderHash(listOf("S1")),
-                tracks = mapOf("S1" to 2000L),
+                tracks = mapOf("S1" to LibraryTrackMeta(2000L, "V", 2000L)),
             )
         fun rmAt(at: Long) =
-            IncomingPlaylistState(0L, "", "", 0L, emptyList(), "", emptyList(), listOf(WirePlaylistRemovedTrack("S1", at)), 0L)
+            IncomingPlaylistState(0L, "", "", emptyList(), listOf(WirePlaylistRemovedTrack("S1", at)), 0L)
         assertTrue("S1" in mergePlaylistState(basePl, rmAt(1999L)).meta.tracks)
         assertTrue("S1" in mergePlaylistState(basePl, rmAt(2000L)).meta.tracks)
         assertFalse("S1" in mergePlaylistState(basePl, rmAt(2001L)).meta.tracks)
@@ -423,10 +421,7 @@ class LibrarySyncWireTest {
                     metaUpdatedAtMs = remote.metaUpdatedAtMs,
                     metaHash = remote.metaHash,
                     description = remote.description,
-                    orderUpdatedAtMs = remote.orderUpdatedAtMs,
-                    order = remote.order,
-                    orderHash = remote.orderHash,
-                    tracks = remote.tracks.entries.map { it.key to it.value },
+                    tracks = remote.tracks.entries.map { IncomingTrackEntry(it.key, it.value.addedAtMs, it.value.pos, it.value.posUpdatedAtMs) },
                     removedTracks = remote.removedTracks.entries.map { WirePlaylistRemovedTrack(it.key, it.value) },
                     deletedAtMs = remote.deletedAtMs,
                 )
@@ -434,7 +429,7 @@ class LibrarySyncWireTest {
             if (!merge.changed) return false
             playlists[syncId] = merge.meta
             if (isPlaylistAlive(merge.meta)) {
-                val ordered = resolvePlaylistOrder(merge.meta.order, merge.meta.tracks)
+                val ordered = resolvePlaylistOrder(merge.meta.tracks)
                 localTracks[syncId] = mergePlaylistTracksPreservingLocal(ordered, localTracks[syncId].orEmpty())
             } else {
                 localTracks.remove(syncId)
@@ -634,16 +629,17 @@ class LibrarySyncWireTest {
                     val localTrack = localOwners[actor.id to sid] ?: "LOCAL:/${actor.id}/$sid.mp3"
                     localOwners[actor.id to sid] = localTrack
                     val initIds = listOf("vid_a_${round % 4}", "vid_b_${round % 3}")
+                    val initKeys = fracKeysN(null, null, initIds.size)
                     val meta =
                         LibraryPlaylistMeta(
                             localId = 1L,
                             metaUpdatedAtMs = nextTs,
                             metaHash = playlistMetaHash("Mix $round", "Desc ${actor.id} $round"),
                             description = "Desc ${actor.id} $round",
-                            orderUpdatedAtMs = nextTs,
-                            order = initIds,
-                            orderHash = playlistOrderHash(initIds),
-                            tracks = initIds.associateWith { nextTs },
+                            tracks =
+                                initIds.zip(initKeys).associate { (id, pos) ->
+                                    id to LibraryTrackMeta(addedAtMs = nextTs, pos = pos, posUpdatedAtMs = nextTs)
+                                },
                             removedTracks = prev?.removedTracks.orEmpty(),
                             deletedAtMs = prev?.deletedAtMs ?: 0L,
                         )
@@ -666,8 +662,10 @@ class LibrarySyncWireTest {
                                         )
                                     1 -> {
                                         val vid = "vid_e_$round"
+                                        val tailPos = prev.tracks.values.maxOfOrNull { it.pos }
+                                        val newPos = fracBetween(tailPos, null)
                                         prev.copy(
-                                            tracks = prev.tracks + (vid to nextTs),
+                                            tracks = prev.tracks + (vid to LibraryTrackMeta(nextTs, newPos, nextTs)),
                                             removedTracks = prev.removedTracks - vid,
                                         )
                                     }
@@ -683,16 +681,21 @@ class LibrarySyncWireTest {
                                         }
                                     }
                                     else -> {
-                                        val rev = resolvePlaylistOrder(prev.order, prev.tracks).reversed()
-                                        prev.copy(
-                                            orderUpdatedAtMs = nextTs,
-                                            order = rev,
-                                            orderHash = playlistOrderHash(rev),
-                                        )
+                                        val ordered = resolvePlaylistOrder(prev.tracks)
+                                        if (ordered.size > 1) {
+                                            val moved = ordered.last()
+                                            val headPos = prev.tracks[ordered.first()]!!.pos
+                                            val newPos = fracBetween(null, headPos)
+                                            prev.copy(
+                                                tracks = prev.tracks + (moved to prev.tracks[moved]!!.copy(pos = newPos, posUpdatedAtMs = nextTs)),
+                                            )
+                                        } else {
+                                            prev
+                                        }
                                     }
                                 }
                             actor.playlists[sid] = updated
-                            val ordered = resolvePlaylistOrder(updated.order, updated.tracks)
+                            val ordered = resolvePlaylistOrder(updated.tracks)
                             actor.localTracks[sid] = mergePlaylistTracksPreservingLocal(ordered, actor.localTracks[sid].orEmpty())
                             broadcastPlaylist(actor, sid)
                         }
@@ -708,8 +711,6 @@ class LibrarySyncWireTest {
                                 prev.copy(
                                     localId = null,
                                     tracks = emptyMap(),
-                                    order = emptyList(),
-                                    orderHash = "",
                                     deletedAtMs = nextTs,
                                 )
                             actor.localTracks.remove(sid)
@@ -744,13 +745,12 @@ class LibrarySyncWireTest {
                 assertEquals(refPl.metaUpdatedAtMs, pPl.metaUpdatedAtMs, "metaUpdated mismatch for $sid on ${p.id}")
                 assertEquals(refPl.metaHash, pPl.metaHash, "metaHash mismatch for $sid on ${p.id}")
                 assertEquals(refPl.description, pPl.description, "desc mismatch for $sid on ${p.id}")
-                assertEquals(refPl.orderUpdatedAtMs, pPl.orderUpdatedAtMs, "orderUpdated mismatch for $sid on ${p.id}")
                 assertEquals(refPl.deletedAtMs, pPl.deletedAtMs, "deleted mismatch for $sid on ${p.id}")
                 assertEquals(refPl.tracks, pPl.tracks, "tracks mismatch for $sid on ${p.id}")
                 assertEquals(refPl.removedTracks, pPl.removedTracks, "removedTracks mismatch for $sid on ${p.id}")
                 assertEquals(
-                    resolvePlaylistOrder(refPl.order, refPl.tracks),
-                    resolvePlaylistOrder(pPl.order, pPl.tracks),
+                    resolvePlaylistOrder(refPl.tracks),
+                    resolvePlaylistOrder(pPl.tracks),
                     "order mismatch for $sid on ${p.id}",
                 )
                 p.localTracks[sid].orEmpty().filter { it.startsWith("LOCAL:") }.forEach { localId ->
@@ -854,7 +854,119 @@ class LibrarySyncWireTest {
     fun crossPlatformPlaylistFnvVectorsMatchDesktop() {
         assertEquals("36ee1a38a7afa094", playlistMetaHash("Road trip", ""))
         assertEquals("0babf7c3b3dcb44d", playlistMetaHash("Café Mix 🎵", "Música & chill — 2026"))
-        assertEquals("178be1227f38798a", playlistOrderHash(listOf("vid_1", "vid_2")))
-        assertEquals("64677131fa1caa82", playlistOrderHash(listOf("vid_2", "vid_1")))
+    }
+
+    @Test
+    fun crossPlatformFractionalIndexingVectorsMatchDesktop() {
+        assertEquals("V", fracBetween(null, null))
+        assertEquals("F", fracBetween(null, "V"))
+        assertEquals("k", fracBetween("V", null))
+        assertEquals("0V", fracBetween("0", "1"))
+        assertEquals("a0k", fracBetween("a0V", "a1"))
+        assertEquals("aF", fracBetween("a", "aV"))
+        assertEquals(emptyList(), fracKeysN(null, null, 0))
+        assertEquals(listOf("V"), fracKeysN(null, null, 1))
+        assertEquals(listOf("F", "V", "k"), fracKeysN(null, null, 3))
+        assertEquals(listOf("7", "F", "V", "k"), fracKeysN(null, null, 4))
+        assertTrue(isValidFracKey("V"))
+        assertTrue(isValidFracKey("0V"))
+        assertFalse(isValidFracKey(""))
+        assertFalse(isValidFracKey("a0"))
+        assertFalse(isValidFracKey("a-b"))
+        val fallback = fracBetween("k", "F")
+        assertTrue(fallback > "k")
+        assertTrue(isValidFracKey(fallback))
+    }
+
+    @Test
+    fun playlistConcurrentIndependentAndConflictingReorders() {
+        val base = 1_765_200_000_000L
+        val keys = fracKeysN(null, null, 4)
+        fun mkBase() =
+            LibraryPlaylistMeta(
+                localId = 1L,
+                metaUpdatedAtMs = base,
+                metaHash = playlistMetaHash("Reorder", ""),
+                tracks =
+                    mapOf(
+                        "S1" to LibraryTrackMeta(base, keys[0], base),
+                        "S2" to LibraryTrackMeta(base, keys[1], base),
+                        "S3" to LibraryTrackMeta(base, keys[2], base),
+                        "S4" to LibraryTrackMeta(base, keys[3], base),
+                    ),
+            )
+        fun incomingOf(m: LibraryPlaylistMeta) =
+            IncomingPlaylistState(
+                metaUpdatedAtMs = m.metaUpdatedAtMs,
+                metaHash = m.metaHash,
+                description = m.description,
+                tracks = m.tracks.entries.map { IncomingTrackEntry(it.key, it.value.addedAtMs, it.value.pos, it.value.posUpdatedAtMs) },
+                removedTracks = m.removedTracks.entries.map { WirePlaylistRemovedTrack(it.key, it.value) },
+                deletedAtMs = m.deletedAtMs,
+            )
+
+        // 1. Independent moves: A moves S4 before S1; B moves S1 after S4.
+        val devA = mkBase().let { it.copy(tracks = it.tracks + ("S4" to it.tracks["S4"]!!.copy(pos = fracBetween(null, keys[0]), posUpdatedAtMs = base + 1000L))) }
+        val devB = mkBase().let { it.copy(tracks = it.tracks + ("S1" to it.tracks["S1"]!!.copy(pos = fracBetween(keys[3], null), posUpdatedAtMs = base + 2000L))) }
+        val ab = mergePlaylistState(devA, incomingOf(devB)).meta
+        val ba = mergePlaylistState(devB, incomingOf(devA)).meta
+        assertEquals(ab.tracks, ba.tracks)
+        assertEquals(listOf("S4", "S2", "S3", "S1"), resolvePlaylistOrder(ab.tracks))
+
+        // 2. Conflicting move of the same track S2: zero duplicates, newer posAtMs wins.
+        val posEarly = fracBetween(null, keys[0])
+        val posLate = fracBetween(keys[3], null)
+        val c1 = mkBase().let { it.copy(tracks = it.tracks + ("S2" to it.tracks["S2"]!!.copy(pos = posEarly, posUpdatedAtMs = base + 1000L))) }
+        val c2 = mkBase().let { it.copy(tracks = it.tracks + ("S2" to it.tracks["S2"]!!.copy(pos = posLate, posUpdatedAtMs = base + 2000L))) }
+        val mc1 = mergePlaylistState(c1, incomingOf(c2)).meta
+        val mc2 = mergePlaylistState(c2, incomingOf(c1)).meta
+        assertEquals(4, mc1.tracks.size)
+        assertEquals(mc1.tracks, mc2.tracks)
+        assertEquals(posLate, mc1.tracks["S2"]!!.pos)
+
+        // Exact timestamp tie broken deterministically by lexicographical max pos.
+        val tie1 = mkBase().let { it.copy(tracks = it.tracks + ("S2" to it.tracks["S2"]!!.copy(pos = posEarly, posUpdatedAtMs = base + 5000L))) }
+        val tie2 = mkBase().let { it.copy(tracks = it.tracks + ("S2" to it.tracks["S2"]!!.copy(pos = posLate, posUpdatedAtMs = base + 5000L))) }
+        val mt1 = mergePlaylistState(tie1, incomingOf(tie2)).meta
+        val mt2 = mergePlaylistState(tie2, incomingOf(tie1)).meta
+        assertEquals(mt1.tracks, mt2.tracks)
+        assertEquals(posLate, mt1.tracks["S2"]!!.pos)
+    }
+
+    @Test
+    fun playlistConcurrentArbitraryPositionInserts() {
+        val base = 1_765_200_000_000L
+        val keys = fracKeysN(null, null, 2)
+        fun mkBase() =
+            LibraryPlaylistMeta(
+                localId = 1L,
+                metaUpdatedAtMs = base,
+                metaHash = playlistMetaHash("Inserts", ""),
+                tracks =
+                    mapOf(
+                        "A" to LibraryTrackMeta(base, keys[0], base),
+                        "B" to LibraryTrackMeta(base, keys[1], base),
+                    ),
+            )
+        fun incomingOf(m: LibraryPlaylistMeta) =
+            IncomingPlaylistState(
+                metaUpdatedAtMs = m.metaUpdatedAtMs,
+                metaHash = m.metaHash,
+                description = m.description,
+                tracks = m.tracks.entries.map { IncomingTrackEntry(it.key, it.value.addedAtMs, it.value.pos, it.value.posUpdatedAtMs) },
+                removedTracks = emptyList(),
+                deletedAtMs = 0L,
+            )
+
+        val p1 = mkBase().let { it.copy(tracks = it.tracks + ("HEAD" to LibraryTrackMeta(base + 1000L, fracBetween(null, keys[0]), base + 1000L))) }
+        val p2 = mkBase().let { it.copy(tracks = it.tracks + ("MID" to LibraryTrackMeta(base + 2000L, fracBetween(keys[0], keys[1]), base + 2000L))) }
+        val p3 = mkBase().let { it.copy(tracks = it.tracks + ("TAIL" to LibraryTrackMeta(base + 3000L, fracBetween(keys[1], null), base + 3000L))) }
+
+        val m12 = mergePlaylistState(p1, incomingOf(p2)).meta
+        val m123 = mergePlaylistState(m12, incomingOf(p3)).meta
+        val m32 = mergePlaylistState(p3, incomingOf(p2)).meta
+        val m321 = mergePlaylistState(m32, incomingOf(p1)).meta
+        assertEquals(m123.tracks, m321.tracks)
+        assertEquals(listOf("HEAD", "A", "MID", "B", "TAIL"), resolvePlaylistOrder(m123.tracks))
     }
 }

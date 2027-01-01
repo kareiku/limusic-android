@@ -433,46 +433,66 @@ internal class LinkSync(
                 val tracks = meta.tracks.toMutableMap()
                 val removedTracks = meta.removedTracks.toMutableMap()
                 val presentSet = ids.toSet()
-                for (vid in ids) {
-                    val oldRem = removedTracks.remove(vid)
-                    if (oldRem != null) {
-                        tracks[vid] = maxOf(epoch, oldRem + 1L, 1L)
-                        changed = true
-                    } else if (vid !in tracks) {
-                        tracks[vid] = epoch
-                        changed = true
-                    }
-                }
                 val gone = tracks.keys.filter { it !in presentSet }
                 for (vid in gone) {
-                    val oldAdd = tracks.remove(vid) ?: continue
-                    removedTracks[vid] = maxOf(epoch, oldAdd + 1L, 1L)
+                    val oldT = tracks.remove(vid) ?: continue
+                    val prev = maxOf(oldT.addedAtMs, oldT.posUpdatedAtMs)
+                    removedTracks[vid] = maxOf(epoch, prev + 1L, 1L)
                     changed = true
                 }
                 val trimmedRemoved = trimLibraryTombstones(removedTracks, MAX_PLAYLIST_TRACK_TOMBSTONES)
                 if (trimmedRemoved.size < removedTracks.size) ledgerOnlyChanged = true
 
-                var orderUpdated = meta.orderUpdatedAtMs
-                var order = meta.order
-                var orderHash = meta.orderHash
-                val expectedOrder = resolvePlaylistOrder(order, tracks)
-                if (ids != expectedOrder) {
-                    val prev = maxOf(orderUpdated, meta.deletedAtMs)
-                    orderUpdated = maxOf(epoch, prev + 1L, 1L)
-                    order = ids
-                    orderHash = playlistOrderHash(order)
-                    changed = true
+                // Compute LIS over surviving tracks that already have valid fractional keys.
+                val existingIndices =
+                    ids.mapIndexedNotNull { idx, vid ->
+                        val t = tracks[vid] ?: return@mapIndexedNotNull null
+                        if (isValidFracKey(t.pos)) Triple(idx, t.pos, vid) else null
+                    }
+                val lisSub = lisKeepIndices(existingIndices.map { it.second to it.third })
+                val isAnchor = BooleanArray(ids.size)
+                for (subI in lisSub) {
+                    isAnchor[existingIndices[subI].first] = true
+                }
+
+                // Assign minimal fractional keys to contiguous non-anchor runs (adds + moves).
+                val mutableRemoved = trimmedRemoved.toMutableMap()
+                var idx = 0
+                while (idx < ids.size) {
+                    if (isAnchor[idx]) {
+                        idx++
+                        continue
+                    }
+                    val start = idx
+                    while (idx < ids.size && !isAnchor[idx]) {
+                        idx++
+                    }
+                    val leftPos = if (start > 0) tracks[ids[start - 1]]?.pos else null
+                    val rightPos = if (idx < ids.size) tracks[ids[idx]]?.pos else null
+                    val keys = fracKeysN(leftPos, rightPos, idx - start)
+                    for (offset in keys.indices) {
+                        val vid = ids[start + offset]
+                        val newPos = keys[offset]
+                        val oldT = tracks[vid]
+                        if (oldT != null) {
+                            val prev = maxOf(oldT.posUpdatedAtMs, meta.deletedAtMs)
+                            tracks[vid] = oldT.copy(pos = newPos, posUpdatedAtMs = maxOf(epoch, prev + 1L, 1L))
+                            changed = true
+                        } else {
+                            val oldRem = mutableRemoved.remove(vid)
+                            val addedAt = if (oldRem != null) maxOf(epoch, oldRem + 1L, 1L) else epoch
+                            tracks[vid] = LibraryTrackMeta(addedAtMs = addedAt, pos = newPos, posUpdatedAtMs = addedAt)
+                            changed = true
+                        }
+                    }
                 }
                 if (changed) {
                     playlists[existingSid] =
                         meta.copy(
                             metaUpdatedAtMs = metaUpdated,
                             metaHash = metaHash,
-                            orderUpdatedAtMs = orderUpdated,
-                            order = order,
-                            orderHash = orderHash,
                             tracks = tracks,
-                            removedTracks = trimmedRemoved,
+                            removedTracks = mutableRemoved,
                         )
                     changedPlaylists += existingSid
                 } else if (trimmedRemoved.size < removedTracks.size) {
@@ -481,16 +501,17 @@ internal class LinkSync(
             } else {
                 val sid = newSyncUuid()
                 seenSyncIds += sid
+                val keys = fracKeysN(null, null, ids.size)
                 playlists[sid] =
                     LibraryPlaylistMeta(
                         localId = lp.id,
                         metaUpdatedAtMs = epoch,
                         metaHash = playlistMetaHash(lp.title, ""),
                         description = "",
-                        orderUpdatedAtMs = epoch,
-                        order = ids,
-                        orderHash = playlistOrderHash(ids),
-                        tracks = ids.associateWith { epoch },
+                        tracks =
+                            ids.zip(keys).associate { (id, pos) ->
+                                id to LibraryTrackMeta(addedAtMs = epoch, pos = pos, posUpdatedAtMs = epoch)
+                            },
                         removedTracks = emptyMap(),
                         deletedAtMs = 0L,
                     )
@@ -510,8 +531,6 @@ internal class LinkSync(
                         meta.copy(
                             localId = null,
                             tracks = emptyMap(),
-                            order = emptyList(),
-                            orderHash = "",
                             deletedAtMs = maxOf(epoch, prev + 1L, 1L),
                         )
                     changedPlaylists += sid
@@ -631,14 +650,16 @@ internal class LinkSync(
                     }
                 val wireTracks =
                     pairs.mapNotNull { pair ->
-                        val atMs = meta.tracks[pair.songId]?.takeIf { it > 0L } ?: return@mapNotNull null
+                        val t = meta.tracks[pair.songId] ?: return@mapNotNull null
+                        if (t.addedAtMs <= 0L || t.posUpdatedAtMs <= 0L || !isValidFracKey(t.pos)) return@mapNotNull null
                         val songWire = songsById[pair.songId]?.toSyncSongWire() ?: return@mapNotNull null
                         buildJsonObject {
-                            put("at_ms", atMs)
+                            put("at_ms", t.addedAtMs)
+                            put("pos", t.pos)
+                            put("pos_at_ms", t.posUpdatedAtMs)
                             put("song", songWire)
                         }
                     }
-                val orderWire = JsonArray(meta.order.map { JsonPrimitive(it) })
                 if (wireTracks.isEmpty()) {
                     msgs +=
                         buildJsonObject {
@@ -647,8 +668,6 @@ internal class LinkSync(
                             put("title", lp.title)
                             put("description", meta.description)
                             put("meta_updated_at_ms", meta.metaUpdatedAtMs)
-                            put("order_updated_at_ms", meta.orderUpdatedAtMs)
-                            put("order", orderWire)
                             put("updated_at_ms", updatedAtMs)
                             put("deleted_at_ms", meta.deletedAtMs)
                             put("chunk", 0)
@@ -666,8 +685,6 @@ internal class LinkSync(
                                 put("title", lp.title)
                                 put("description", meta.description)
                                 put("meta_updated_at_ms", meta.metaUpdatedAtMs)
-                                put("order_updated_at_ms", meta.orderUpdatedAtMs)
-                                put("order", if (idx == 0) orderWire else JsonArray(emptyList()))
                                 put("updated_at_ms", updatedAtMs)
                                 put("deleted_at_ms", meta.deletedAtMs)
                                 put("chunk", idx)
@@ -685,8 +702,6 @@ internal class LinkSync(
                         put("title", "")
                         put("description", "")
                         put("meta_updated_at_ms", meta.metaUpdatedAtMs)
-                        put("order_updated_at_ms", meta.orderUpdatedAtMs)
-                        put("order", JsonArray(emptyList()))
                         put("updated_at_ms", updatedAtMs)
                         put("deleted_at_ms", meta.deletedAtMs)
                         put("chunk", 0)
@@ -874,10 +889,9 @@ internal class LinkSync(
     ) {
         val syncId = a.str("sync_id")?.trim()?.takeIf(::isValidLibraryId) ?: return
         val metaUpdatedAtMs = a.long("meta_updated_at_ms").coerceAtLeast(0L)
-        val orderUpdatedAtMs = a.long("order_updated_at_ms").coerceAtLeast(0L)
         val updatedAtMs = a.long("updated_at_ms").coerceAtLeast(0L)
         val deletedAtMs = a.long("deleted_at_ms").coerceAtLeast(0L)
-        val remoteTs = maxOf(updatedAtMs, deletedAtMs, metaUpdatedAtMs, orderUpdatedAtMs)
+        val remoteTs = maxOf(updatedAtMs, deletedAtMs, metaUpdatedAtMs)
         if (remoteTs <= 0L) return
         val chunk = a.long("chunk").toInt()
         val chunks = a.long("chunks").toInt()
@@ -885,7 +899,6 @@ internal class LinkSync(
         val rawTracks = (a["tracks"] as? JsonArray).orEmpty().toList()
         val title = a.str("title").orEmpty()
         val description = a.str("description").orEmpty()
-        val order = parsePlaylistOrder(a)
         val removedTracks = parsePlaylistRemovedTracks(a)
 
         val assembled: AssembledPlaylist? =
@@ -895,8 +908,6 @@ internal class LinkSync(
                         title = title,
                         description = description,
                         metaUpdatedAtMs = metaUpdatedAtMs,
-                        orderUpdatedAtMs = orderUpdatedAtMs,
-                        order = order,
                         deletedAtMs = deletedAtMs,
                         removedTracks = removedTracks,
                         tracks = rawTracks,
@@ -912,8 +923,6 @@ internal class LinkSync(
                                 title = title,
                                 description = description,
                                 metaUpdatedAtMs = metaUpdatedAtMs,
-                                orderUpdatedAtMs = orderUpdatedAtMs,
-                                order = emptyList(),
                                 deletedAtMs = deletedAtMs,
                                 removedTracks = emptyList(),
                                 chunks = chunks,
@@ -924,17 +933,14 @@ internal class LinkSync(
                         buf.chunks = chunks
                     }
                     buf.metaUpdatedAtMs = maxOf(buf.metaUpdatedAtMs, metaUpdatedAtMs)
-                    buf.orderUpdatedAtMs = maxOf(buf.orderUpdatedAtMs, orderUpdatedAtMs)
                     buf.deletedAtMs = maxOf(buf.deletedAtMs, deletedAtMs)
                     if (chunk == 0) {
                         buf.title = title
                         buf.description = description
-                        buf.order = order
                         buf.removedTracks = removedTracks
                     } else {
                         if (buf.title.isEmpty() && title.isNotEmpty()) buf.title = title
                         if (buf.description.isEmpty() && description.isNotEmpty()) buf.description = description
-                        if (buf.order.isEmpty() && order.isNotEmpty()) buf.order = order
                         if (buf.removedTracks.isEmpty() && removedTracks.isNotEmpty()) buf.removedTracks = removedTracks
                     }
                     buf.parts[chunk] = rawTracks
@@ -945,8 +951,6 @@ internal class LinkSync(
                             title = buf.title,
                             description = buf.description,
                             metaUpdatedAtMs = buf.metaUpdatedAtMs,
-                            orderUpdatedAtMs = buf.orderUpdatedAtMs,
-                            order = buf.order,
                             deletedAtMs = buf.deletedAtMs,
                             removedTracks = buf.removedTracks,
                             tracks = all,
@@ -965,10 +969,15 @@ internal class LinkSync(
                 metaUpdatedAtMs = done.metaUpdatedAtMs,
                 metaHash = if (done.metaUpdatedAtMs > 0L) playlistMetaHash(finalTitle, done.description) else "",
                 description = done.description,
-                orderUpdatedAtMs = done.orderUpdatedAtMs,
-                order = done.order,
-                orderHash = if (done.orderUpdatedAtMs > 0L) playlistOrderHash(done.order) else "",
-                tracks = parsedTracks.map { it.videoId to it.atMs },
+                tracks =
+                    parsedTracks.map {
+                        IncomingTrackEntry(
+                            videoId = it.videoId,
+                            addedAtMs = it.atMs,
+                            pos = it.pos,
+                            posUpdatedAtMs = it.posAtMs,
+                        )
+                    },
                 removedTracks = done.removedTracks,
                 deletedAtMs = done.deletedAtMs,
             )
@@ -990,7 +999,7 @@ internal class LinkSync(
                         val nextTitle = if (merge.applyMeta || existingPl == null) finalTitle else existingPl.title
                         val songsToInsert = parsedTracks.map { it.song }
                         if (songsToInsert.isNotEmpty()) local.insertSongs(songsToInsert)
-                        val orderedIds = resolvePlaylistOrder(merge.meta.order, merge.meta.tracks)
+                        val orderedIds = resolvePlaylistOrder(merge.meta.tracks)
                         val thumb =
                             songsToInsert.firstOrNull { !it.thumbnails.isNullOrBlank() }?.thumbnails
                                 ?: existingPl?.thumbnail

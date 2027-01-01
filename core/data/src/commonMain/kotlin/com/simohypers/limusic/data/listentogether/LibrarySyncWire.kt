@@ -29,11 +29,136 @@ internal const val MAX_LIB_CHUNK_BUFFERS = 32
 internal const val MAX_LIB_TOMBSTONES = 1000
 internal const val MAX_PLAYLIST_TRACK_TOMBSTONES = 1000
 
+/** Base-62 alphabet in strictly ascending ASCII order for lexicographical fractional indexing. */
+internal const val FRAC_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+internal const val MAX_FRAC_KEY_LEN = 128
+
+private fun fracDigitVal(ch: Char): Int =
+    when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'A'..'Z' -> ch - 'A' + 10
+        in 'a'..'z' -> ch - 'a' + 36
+        else -> -1
+    }
+
+internal fun isValidFracKey(s: String): Boolean =
+    s.isNotEmpty() &&
+        s.length <= MAX_FRAC_KEY_LEN &&
+        s.all { it in '0'..'9' || it in 'A'..'Z' || it in 'a'..'z' } &&
+        !s.endsWith('0')
+
+/**
+ * Generate a base-62 fractional indexing key strictly between [before] and [after].
+ * Matches desktop `frac_between` in `devicelink/library.rs`.
+ * If `before >= after`, treats [after] as null (append after [before]).
+ */
+internal fun fracBetween(
+    before: String?,
+    after: String?,
+): String {
+    val effAfter = if (before != null && after != null && before >= after) null else after
+    var afterOpen = effAfter == null
+    val out = StringBuilder()
+    var i = 0
+    while (out.length < MAX_FRAC_KEY_LEN) {
+        val lo = before?.getOrNull(i)?.let(::fracDigitVal)?.takeIf { it >= 0 } ?: 0
+        val hi = if (afterOpen) 62 else effAfter?.getOrNull(i)?.let(::fracDigitVal)?.takeIf { it >= 0 } ?: 0
+        if (hi > lo + 1) {
+            out.append(FRAC_DIGITS[(lo + hi) / 2])
+            return out.toString()
+        }
+        out.append(FRAC_DIGITS[lo])
+        if (hi == lo + 1) {
+            afterOpen = true
+        }
+        i++
+    }
+    return out.toString()
+}
+
+/**
+ * Generate [n] evenly spaced fractional indexing keys strictly between [before] and [after].
+ * Matches desktop `frac_keys_n` in `devicelink/library.rs`.
+ */
+internal fun fracKeysN(
+    before: String?,
+    after: String?,
+    n: Int,
+): List<String> {
+    if (n <= 0) return emptyList()
+    val out = ArrayList<String>(n)
+
+    fun fill(
+        lo: String?,
+        hi: String?,
+        count: Int,
+    ) {
+        if (count <= 0) return
+        val mid = count / 2
+        val key = fracBetween(lo, hi)
+        fill(lo, key, mid)
+        out += key
+        fill(key, hi, count - mid - 1)
+    }
+    fill(before, after, n)
+    return out
+}
+
+/** Indices into [items] forming a Longest Increasing Subsequence (strictly ascending). */
+internal fun lisKeepIndices(items: List<Pair<String, String>>): List<Int> {
+    val n = items.size
+    if (n == 0) return emptyList()
+    val tails = mutableListOf<Int>()
+    val prev = IntArray(n) { -1 }
+
+    fun lessThan(
+        a: Pair<String, String>,
+        b: Pair<String, String>,
+    ): Boolean {
+        val cmp = a.first.compareTo(b.first)
+        return if (cmp != 0) cmp < 0 else a.second < b.second
+    }
+
+    for (i in 0 until n) {
+        var lo = 0
+        var hi = tails.size
+        while (lo < hi) {
+            val mid = (lo + hi) / 2
+            if (lessThan(items[tails[mid]], items[i])) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if (lo > 0) prev[i] = tails[lo - 1]
+        if (lo == tails.size) {
+            tails += i
+        } else {
+            tails[lo] = i
+        }
+    }
+    val res = mutableListOf<Int>()
+    var cur = tails.lastOrNull() ?: -1
+    while (cur != -1) {
+        res += cur
+        cur = prev[cur]
+    }
+    res.reverse()
+    return res
+}
+
 @Serializable
 internal data class LibraryLedger(
     val items: Map<String, Long> = emptyMap(),
     val removed: Map<String, Long> = emptyMap(),
     val playlists: Map<String, LibraryPlaylistMeta> = emptyMap(),
+)
+
+@Serializable
+internal data class LibraryTrackMeta(
+    @SerialName("added_at_ms") val addedAtMs: Long = 0L,
+    val pos: String = "",
+    @SerialName("pos_updated_at_ms") val posUpdatedAtMs: Long = 0L,
 )
 
 @Serializable
@@ -43,10 +168,7 @@ internal data class LibraryPlaylistMeta(
     @SerialName("meta_hash") val metaHash: String = "",
     /** Preserved across Android edits because Room `LocalPlaylistEntity` has no description column. */
     val description: String = "",
-    @SerialName("order_updated_at_ms") val orderUpdatedAtMs: Long = 0L,
-    val order: List<String> = emptyList(),
-    @SerialName("order_hash") val orderHash: String = "",
-    val tracks: Map<String, Long> = emptyMap(),
+    val tracks: Map<String, LibraryTrackMeta> = emptyMap(),
     @SerialName("removed_tracks") val removedTracks: Map<String, Long> = emptyMap(),
     @SerialName("deleted_at_ms") val deletedAtMs: Long = 0L,
 )
@@ -55,8 +177,6 @@ internal data class PlaylistChunkBuffer(
     var title: String,
     var description: String,
     var metaUpdatedAtMs: Long,
-    var orderUpdatedAtMs: Long,
-    var order: List<String>,
     var deletedAtMs: Long,
     var removedTracks: List<WirePlaylistRemovedTrack>,
     var chunks: Int,
@@ -67,8 +187,6 @@ internal data class AssembledPlaylist(
     val title: String,
     val description: String,
     val metaUpdatedAtMs: Long,
-    val orderUpdatedAtMs: Long,
-    val order: List<String>,
     val deletedAtMs: Long,
     val removedTracks: List<WirePlaylistRemovedTrack>,
     val tracks: List<JsonElement>,
@@ -77,6 +195,8 @@ internal data class AssembledPlaylist(
 internal data class WirePlaylistTrack(
     val videoId: String,
     val atMs: Long,
+    val pos: String,
+    val posAtMs: Long,
     val song: SongEntity,
 )
 
@@ -89,12 +209,16 @@ internal data class IncomingPlaylistState(
     val metaUpdatedAtMs: Long,
     val metaHash: String,
     val description: String,
-    val orderUpdatedAtMs: Long,
-    val order: List<String>,
-    val orderHash: String,
-    val tracks: List<Pair<String, Long>>,
+    val tracks: List<IncomingTrackEntry>,
     val removedTracks: List<WirePlaylistRemovedTrack>,
     val deletedAtMs: Long,
+)
+
+internal data class IncomingTrackEntry(
+    val videoId: String,
+    val addedAtMs: Long,
+    val pos: String,
+    val posUpdatedAtMs: Long,
 )
 
 internal data class PlaylistMergeResult(
@@ -188,43 +312,25 @@ internal fun playlistMetaHash(
     description: String,
 ): String = fnv1aHex(listOf(title, description))
 
-internal fun playlistOrderHash(order: List<String>): String = fnv1aHex(order)
-
 internal fun playlistAliveTs(meta: LibraryPlaylistMeta): Long {
-    val maxTrack = meta.tracks.values.maxOrNull() ?: 0L
-    return maxOf(meta.metaUpdatedAtMs, meta.orderUpdatedAtMs, maxTrack)
+    val maxTrack = meta.tracks.values.maxOfOrNull { maxOf(it.addedAtMs, it.posUpdatedAtMs) } ?: 0L
+    return maxOf(meta.metaUpdatedAtMs, maxTrack)
 }
 
 internal fun isPlaylistAlive(meta: LibraryPlaylistMeta): Boolean =
     meta.deletedAtMs == 0L || playlistAliveTs(meta) >= meta.deletedAtMs
 
 internal fun playlistWireUpdatedAt(meta: LibraryPlaylistMeta): Long {
-    val maxTrack = meta.tracks.values.maxOrNull() ?: 0L
+    val maxTrack = meta.tracks.values.maxOfOrNull { maxOf(it.addedAtMs, it.posUpdatedAtMs) } ?: 0L
     val maxRem = meta.removedTracks.values.maxOrNull() ?: 0L
-    return maxOf(meta.metaUpdatedAtMs, meta.orderUpdatedAtMs, meta.deletedAtMs, maxTrack, maxRem, 1L)
+    return maxOf(meta.metaUpdatedAtMs, meta.deletedAtMs, maxTrack, maxRem, 1L)
 }
 
-/**
- * Deterministic ordered shareable track IDs: [order] filtered to live [tracks], followed by any
- * remaining live [tracks] sorted by `(addedAtMs ASC, videoId ASC)`.
- */
-internal fun resolvePlaylistOrder(
-    order: List<String>,
-    tracks: Map<String, Long>,
-): List<String> {
-    val out = ArrayList<String>(tracks.size)
-    val seen = HashSet<String>(tracks.size)
-    for (id in order) {
-        if (id in tracks && seen.add(id)) {
-            out += id
-        }
-    }
+/** Deterministic ordered shareable track IDs sorted by `(pos ASC, videoId ASC)`. */
+internal fun resolvePlaylistOrder(tracks: Map<String, LibraryTrackMeta>): List<String> =
     tracks.entries
-        .filter { it.key !in seen }
-        .sortedWith(compareBy<Map.Entry<String, Long>>({ it.value }, { it.key }))
-        .forEach { out += it.key }
-    return out
-}
+        .sortedWith(compareBy<Map.Entry<String, LibraryTrackMeta>>({ it.value.pos }, { it.key }))
+        .map { it.key }
 
 internal fun newSyncUuid(): String {
     val b = Random.nextBytes(16)
@@ -247,7 +353,8 @@ internal fun trimLibraryTombstones(
 
 /**
  * Merge an incoming playlist state into [local] using integrity-first, song-by-song tombstone
- * rules. Matches desktop `merge_playlist_state` in `devicelink/library.rs`.
+ * membership + per-track LWW fractional indexing.
+ * Matches desktop `merge_playlist_state` in `devicelink/library.rs`.
  */
 internal fun mergePlaylistState(
     local: LibraryPlaylistMeta,
@@ -271,38 +378,51 @@ internal fun mergePlaylistState(
         applyMeta = true
     }
 
-    var orderUpdated = local.orderUpdatedAtMs
-    var order = local.order
-    var orderHash = local.orderHash
-    if (
-        incoming.orderUpdatedAtMs > 0L &&
-        (
-            incoming.orderUpdatedAtMs > local.orderUpdatedAtMs ||
-                (incoming.orderUpdatedAtMs == local.orderUpdatedAtMs && incoming.orderHash > local.orderHash)
-        )
-    ) {
-        orderUpdated = incoming.orderUpdatedAtMs
-        order = incoming.order
-        orderHash = incoming.orderHash
-    }
-
     val tracks = local.tracks.toMutableMap()
     val removedTracks = local.removedTracks.toMutableMap()
 
-    for ((vid, atMs) in incoming.tracks) {
-        if (atMs <= 0L || !isValidLibraryId(vid) || vid.length > 64) continue
+    for (entry in incoming.tracks) {
+        val vid = entry.videoId
+        if (
+            entry.addedAtMs <= 0L ||
+            entry.posUpdatedAtMs <= 0L ||
+            !isValidLibraryId(vid) ||
+            vid.length > 64 ||
+            !isValidFracKey(entry.pos)
+        ) {
+            continue
+        }
         val localRem = removedTracks[vid] ?: 0L
-        val localAdd = tracks[vid] ?: 0L
-        val accept = (localAdd == 0L && localRem == 0L) || localAdd > 0L || atMs >= localRem
+        val localAdd = tracks[vid]?.addedAtMs ?: 0L
+        val accept = (localAdd == 0L && localRem == 0L) || localAdd > 0L || entry.addedAtMs >= localRem
         if (accept) {
-            tracks[vid] = maxOf(localAdd, atMs)
             removedTracks.remove(vid)
+            val existing = tracks[vid]
+            if (existing != null) {
+                val nextAdd = maxOf(existing.addedAtMs, entry.addedAtMs)
+                val takePos =
+                    entry.posUpdatedAtMs > existing.posUpdatedAtMs ||
+                        (entry.posUpdatedAtMs == existing.posUpdatedAtMs && entry.pos > existing.pos)
+                tracks[vid] =
+                    if (takePos) {
+                        LibraryTrackMeta(addedAtMs = nextAdd, pos = entry.pos, posUpdatedAtMs = entry.posUpdatedAtMs)
+                    } else {
+                        existing.copy(addedAtMs = nextAdd)
+                    }
+            } else {
+                tracks[vid] =
+                    LibraryTrackMeta(
+                        addedAtMs = entry.addedAtMs,
+                        pos = entry.pos,
+                        posUpdatedAtMs = entry.posUpdatedAtMs,
+                    )
+            }
         }
     }
 
     for (rem in incoming.removedTracks) {
         if (rem.atMs <= 0L || !isValidLibraryId(rem.videoId) || rem.videoId.length > 64) continue
-        val localAdd = tracks[rem.videoId] ?: 0L
+        val localAdd = tracks[rem.videoId]?.addedAtMs ?: 0L
         val localRem = removedTracks[rem.videoId] ?: 0L
         val applyRemove = if (localAdd > 0L) rem.atMs > localAdd else true
         if (applyRemove) {
@@ -319,9 +439,6 @@ internal fun mergePlaylistState(
             metaUpdatedAtMs = metaUpdated,
             metaHash = metaHash,
             description = description,
-            orderUpdatedAtMs = orderUpdated,
-            order = order,
-            orderHash = orderHash,
             tracks = tracks,
             removedTracks = trimmedRemoved,
             deletedAtMs = deletedAt,
@@ -332,8 +449,6 @@ internal fun mergePlaylistState(
             merged.copy(
                 localId = null,
                 tracks = emptyMap(),
-                order = emptyList(),
-                orderHash = "",
             )
     }
 
@@ -341,9 +456,6 @@ internal fun mergePlaylistState(
         merged.metaUpdatedAtMs != local.metaUpdatedAtMs ||
             merged.metaHash != local.metaHash ||
             merged.description != local.description ||
-            merged.orderUpdatedAtMs != local.orderUpdatedAtMs ||
-            merged.order != local.order ||
-            merged.orderHash != local.orderHash ||
             merged.tracks != local.tracks ||
             merged.removedTracks != local.removedTracks ||
             merged.deletedAtMs != local.deletedAtMs
@@ -561,13 +673,6 @@ internal fun JsonElement.toSyncSongEntity(atMs: Long): SongEntity? {
     )
 }
 
-internal fun parsePlaylistOrder(obj: JsonObject): List<String> =
-    (obj["order"] as? JsonArray)
-        .orEmpty()
-        .mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim() }
-        .filter { isValidLibraryId(it) && it.length <= 64 }
-        .distinct()
-
 internal fun parsePlaylistRemovedTracks(obj: JsonObject): List<WirePlaylistRemovedTrack> =
     (obj["removed_tracks"] as? JsonArray).orEmpty().mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
@@ -580,9 +685,11 @@ internal fun parsePlaylistTrackEntries(raw: List<JsonElement>): List<WirePlaylis
     raw.mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
         val atMs = o.long("at_ms").takeIf { it > 0L } ?: return@mapNotNull null
+        val pos = o.str("pos")?.trim()?.takeIf(::isValidFracKey) ?: return@mapNotNull null
+        val posAtMs = o.long("pos_at_ms").takeIf { it > 0L } ?: atMs
         val songEl = o["song"] ?: return@mapNotNull null
         val entity = songEl.toSyncSongEntity(atMs) ?: return@mapNotNull null
-        WirePlaylistTrack(videoId = entity.videoId, atMs = atMs, song = entity)
+        WirePlaylistTrack(videoId = entity.videoId, atMs = atMs, pos = pos, posAtMs = posAtMs, song = entity)
     }
 
 internal fun buildLibraryItemMessages(
