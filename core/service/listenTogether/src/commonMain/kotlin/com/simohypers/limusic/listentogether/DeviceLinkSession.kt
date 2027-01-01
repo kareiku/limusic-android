@@ -81,11 +81,6 @@ sealed interface LinkEvent {
         val id: String,
     ) : LinkEvent
 
-    /** Another linked device went offline or left the room. */
-    data class PeerOffline(
-        val id: String,
-    ) : LinkEvent
-
     /** Shared data from another device (a `sync_*` action), as sent. */
     data class Sync(
         val from: String,
@@ -382,13 +377,8 @@ class DeviceLinkSession(
                         isPlaying = if (wasHost) false else s.isPlaying,
                     )
                 }
-                _events.emit(LinkEvent.PeerOffline(id))
             }
-            MessageTypes.USER_DISCONNECTED -> {
-                val id = (payload as? UserDisconnectedPayload)?.userId
-                setOnline(id, false)
-                if (id != null) _events.emit(LinkEvent.PeerOffline(id))
-            }
+            MessageTypes.USER_DISCONNECTED -> setOnline((payload as? UserDisconnectedPayload)?.userId, false)
             MessageTypes.USER_RECONNECTED -> {
                 val id = (payload as? UserReconnectedPayload)?.userId ?: return
                 setOnline(id, true)

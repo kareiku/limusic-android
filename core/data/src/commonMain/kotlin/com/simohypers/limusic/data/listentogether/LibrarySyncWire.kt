@@ -1,17 +1,10 @@
 package com.simohypers.limusic.data.listentogether
 
-import com.simohypers.limusic.common.isLocalSong
 import com.simohypers.limusic.domain.data.entities.AlbumEntity
 import com.simohypers.limusic.domain.data.entities.ArtistEntity
 import com.simohypers.limusic.domain.data.entities.PlaylistEntity
-import com.simohypers.limusic.domain.data.entities.SongEntity
 import com.simohypers.limusic.domain.extension.epochMillisToLocalDateTime
-import com.simohypers.limusic.domain.utils.MusicVideoType
 import com.simohypers.limusic.domain.utils.isRadioPlaylistId
-import kotlinx.datetime.LocalDateTime
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toInstant
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -19,48 +12,17 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import kotlin.random.Random
-import kotlin.time.ExperimentalTime
 
 // Wire contract and ledger types for optional per-pair library synchronisation
-// (`sync_library_items`, `sync_library_playlist`). Desktop (`devicelink/library.rs`) speaks the
-// exact same JSON shapes.
+// (`sync_library_items`). Desktop (`devicelink/library.rs`) speaks the exact same JSON shapes.
 
 internal const val MAX_LIB_ITEMS = 100
-internal const val PLAYLIST_CHUNK = 150
-internal const val MAX_LIB_CHUNKS = 50
-internal const val MAX_LIB_CHUNK_BUFFERS = 32
 internal const val MAX_LIB_TOMBSTONES = 1000
 
 @Serializable
 internal data class LibraryLedger(
     val items: Map<String, Long> = emptyMap(),
     val removed: Map<String, Long> = emptyMap(),
-    val playlists: Map<String, LibraryPlaylistMeta> = emptyMap(),
-)
-
-@Serializable
-internal data class LibraryPlaylistMeta(
-    @SerialName("local_id") val localId: Long? = null,
-    @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
-    @SerialName("deleted_at_ms") val deletedAtMs: Long = 0L,
-    val hash: String = "",
-    val description: String = "",
-)
-
-internal data class PlaylistChunkBuffer(
-    var title: String,
-    var description: String,
-    var deletedAtMs: Long,
-    var chunks: Int,
-    val parts: MutableMap<Int, List<JsonElement>> = mutableMapOf(),
-)
-
-internal data class AssembledPlaylist(
-    val title: String,
-    val description: String,
-    val deletedAtMs: Long,
-    val tracks: List<JsonElement>,
 )
 
 internal data class WireLibraryItem(
@@ -126,38 +88,6 @@ internal fun isGoogleImageUrl(url: String): Boolean {
     return listOf("googleusercontent.com", "ggpht.com", "ytimg.com").any { domain ->
         host == domain || host.endsWith(".$domain")
     }
-}
-
-internal fun libraryPlaylistHash(
-    title: String,
-    description: String,
-    videoIds: List<String>,
-): String {
-    // FNV-1a 64-bit, matching desktop `devicelink/library.rs`.
-    var h = -3750763034362895579L // 0xcbf29ce484222325u64
-    val prime = 1099511628211L // 0x100000001b3u64
-    fun feed(bytes: ByteArray) {
-        for (b in bytes) {
-            h = h xor (b.toLong() and 0xffL)
-            h *= prime
-        }
-        h = h xor 0xffL
-        h *= prime
-    }
-    feed(title.encodeToByteArray())
-    feed(description.encodeToByteArray())
-    for (id in videoIds) {
-        feed(id.encodeToByteArray())
-    }
-    return h.toULong().toString(16).padStart(16, '0')
-}
-
-internal fun newSyncUuid(): String {
-    val b = Random.nextBytes(16)
-    b[6] = ((b[6].toInt() and 0x0f) or 0x40).toByte()
-    b[8] = ((b[8].toInt() and 0x3f) or 0x80).toByte()
-    val h = b.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-    return "${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}"
 }
 
 internal fun trimLibraryTombstones(map: Map<String, Long>): Map<String, Long> {
@@ -306,108 +236,6 @@ internal fun mergeSavedItems(
         removed = trimLibraryTombstones(removed),
         changedItems = changedItems,
         changedRemoved = changedRemoved,
-    )
-}
-
-/**
- * Integrity-first, then epoch conflict rule for local playlists.
- * Matches desktop `should_apply_remote_playlist` in `devicelink/library.rs`.
- */
-internal fun shouldApplyRemotePlaylist(
-    localUpdatedMs: Long,
-    localDeletedMs: Long,
-    localHash: String,
-    remoteUpdatedMs: Long,
-    remoteDeletedMs: Long,
-    remoteHash: String,
-): Boolean {
-    val remoteTs = maxOf(remoteUpdatedMs, remoteDeletedMs)
-    if (remoteTs <= 0L) return false
-    val localTs = maxOf(localUpdatedMs, localDeletedMs)
-    if (localTs == 0L || remoteTs > localTs) return true
-    if (remoteTs < localTs) return false
-    val remoteDel = remoteDeletedMs > remoteUpdatedMs
-    val localDel = localDeletedMs > localUpdatedMs
-    if (remoteDel != localDel) return !remoteDel
-    if (remoteDel) return false
-    return remoteHash > localHash
-}
-
-/**
- * Combine incoming shareable playlist video IDs with any local-file tracks already in the
- * playlist, dropping any `LOCAL:` id from remote and appending local tracks at the end.
- */
-internal fun mergePlaylistTracksPreservingLocal(
-    remoteVideoIds: List<String>,
-    existingSongIds: List<String>,
-): List<String> = remoteVideoIds.filterNot { it.isLocalSong() } + existingSongIds.filter { it.isLocalSong() }
-
-@OptIn(ExperimentalTime::class)
-internal fun LocalDateTime?.toEpochMsOr(fallback: Long): Long =
-    this?.let {
-        runCatching { it.toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds() }.getOrNull()
-    } ?: fallback
-
-internal fun SongEntity.toSyncSongWire(): JsonObject? {
-    if (!isValidLibraryId(videoId) || videoId.length > 64) return null
-    return buildJsonObject {
-        put("id", videoId)
-        put("title", title)
-        put(
-            "artists",
-            buildJsonArray {
-                artistName.orEmpty().forEachIndexed { i, name ->
-                    val trimmed = name.trim()
-                    if (trimmed.isNotEmpty()) {
-                        add(
-                            buildJsonObject {
-                                put("name", trimmed)
-                                artistId?.getOrNull(i)?.takeIf { it.isNotBlank() }?.let { put("id", it) }
-                            },
-                        )
-                    }
-                }
-            },
-        )
-        albumName?.takeIf { it.isNotBlank() }?.let { name ->
-            put(
-                "album",
-                buildJsonObject {
-                    put("name", name)
-                    albumId?.takeIf { it.isNotBlank() }?.let { put("id", it) }
-                },
-            )
-        }
-        put("duration_s", durationSeconds)
-        thumbnails?.takeIf { isGoogleImageUrl(it) }?.let { put("thumbnail", it) }
-        put("video", MusicVideoType.isVideoSong(videoType))
-    }
-}
-
-internal fun JsonElement.toSyncSongEntity(atMs: Long): SongEntity? {
-    val song = this as? JsonObject ?: return null
-    val id = song.str("id")?.trim()?.takeIf { isValidLibraryId(it) && it.length <= 64 } ?: return null
-    val artists = (song["artists"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
-    val album = song["album"] as? JsonObject
-    val secs = song.long("duration_s").toInt().coerceAtLeast(0)
-    val thumb = song.str("thumbnail")?.trim()?.takeIf { isGoogleImageUrl(it) }
-    return SongEntity(
-        videoId = id,
-        albumId = album?.str("id"),
-        albumName = album?.str("name"),
-        artistId = artists.map { it.str("id").orEmpty() },
-        artistName = artists.map { it.str("name").orEmpty() },
-        duration = "${secs / 60}:${(secs % 60).toString().padStart(2, '0')}",
-        durationSeconds = secs,
-        isAvailable = true,
-        isExplicit = false,
-        likeStatus = "",
-        thumbnails = thumb,
-        title = song.str("title").orEmpty(),
-        videoType = if (song.bool("video")) "MUSIC_VIDEO_TYPE_OMV" else "MUSIC_VIDEO_TYPE_ATV",
-        category = null,
-        resultType = null,
-        inLibrary = epochMillisToLocalDateTime(atMs.coerceAtLeast(1L)),
     )
 }
 

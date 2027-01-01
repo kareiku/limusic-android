@@ -267,7 +267,7 @@ class DeviceLinkBridge(
                     }
                 // Back in the room while playing: say so, or the room keeps what it last heard.
                 LinkEvent.Joined -> onMain { if (handler.player.isPlaying) changeTrack(true) else null }?.let { session.publish(it) }
-                LinkEvent.Kicked, is LinkEvent.PeerOnline, is LinkEvent.PeerOffline, is LinkEvent.Sync -> Unit
+                LinkEvent.Kicked, is LinkEvent.PeerOnline, is LinkEvent.Sync -> Unit
                 is LinkEvent.Remote -> withContext(Dispatchers.Main) { apply(event.action) }
             }
         }

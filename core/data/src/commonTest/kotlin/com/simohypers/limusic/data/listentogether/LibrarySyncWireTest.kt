@@ -1,11 +1,9 @@
 package com.simohypers.limusic.data.listentogether
 
-import com.simohypers.limusic.domain.data.entities.SongEntity
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -84,71 +82,6 @@ class LibrarySyncWireTest {
     }
 
     @Test
-    fun syncSongRoundtripsAndRejectsLocalFiles() {
-        val song =
-            SongEntity(
-                videoId = "dQw4w9WgXcQ",
-                albumId = "MPREb_x",
-                albumName = "Album",
-                artistId = listOf("UCone", ""),
-                artistName = listOf("One", "Two"),
-                duration = "3:33",
-                durationSeconds = 213,
-                isAvailable = true,
-                isExplicit = false,
-                likeStatus = "",
-                thumbnails = "https://lh3.googleusercontent.com/a",
-                title = "Song",
-                videoType = "MUSIC_VIDEO_TYPE_ATV",
-                category = null,
-                resultType = null,
-            )
-        val wire = song.toSyncSongWire()
-        assertNotNull(wire)
-        val back = wire.toSyncSongEntity(1_765_100_000_000L)
-        assertNotNull(back)
-        assertEquals("dQw4w9WgXcQ", back.videoId)
-        assertEquals("Song", back.title)
-        assertEquals(listOf("One", "Two"), back.artistName)
-        assertEquals(listOf("UCone", ""), back.artistId)
-        assertEquals("MPREb_x", back.albumId)
-        assertEquals("Album", back.albumName)
-        assertEquals(213, back.durationSeconds)
-        assertEquals("3:33", back.duration)
-        assertEquals("https://lh3.googleusercontent.com/a", back.thumbnails)
-
-        val local = song.copy(videoId = "LOCAL:/home/me/a.mp3")
-        assertNull(local.toSyncSongWire())
-        assertNull(Json.parseToJsonElement("""{"id":"LOCAL:/a.mp3","title":"x"}""").toSyncSongEntity(1000L))
-    }
-
-    @Test
-    fun playlistHashIsDeterministicAndOrderSensitive() {
-        val h1 = libraryPlaylistHash("Mix", "", listOf("vid_1", "vid_2"))
-        val h2 = libraryPlaylistHash("Mix", "", listOf("vid_1", "vid_2"))
-        val h3 = libraryPlaylistHash("Mix", "", listOf("vid_2", "vid_1"))
-        val h4 = libraryPlaylistHash("Other", "", listOf("vid_1", "vid_2"))
-        assertEquals(h1, h2)
-        assertEquals(16, h1.length)
-        assertTrue(h1 != h3)
-        assertTrue(h1 != h4)
-    }
-
-    @Test
-    fun desktopPlaylistChunkWireShapeParses() {
-        val desktopMsg =
-            Json.parseToJsonElement(
-                """{"kind":"sync_library_playlist","sync_id":"pl-1","title":"Road trip","description":"","updated_at_ms":1000,"deleted_at_ms":0,"chunk":0,"chunks":1,"tracks":[{"id":"dQw4w9WgXcQ","title":"Song","artists":[{"name":"One","id":"UCone"}],"album":{"name":"Album","id":"MPREb_x"},"duration_s":213,"thumbnail":"https://lh3.googleusercontent.com/a","video":false}]}""",
-            ).jsonObject
-        val tracks = desktopMsg["tracks"] as JsonArray
-        assertEquals(1, tracks.size)
-        val song = tracks[0].toSyncSongEntity(desktopMsg.long("updated_at_ms"))
-        assertNotNull(song)
-        assertEquals("dQw4w9WgXcQ", song.videoId)
-        assertEquals("One", song.artistName?.first())
-    }
-
-    @Test
     fun reconcileSeedsNewItemsWithCurrentEpochAndAdvancesRemovals() {
         val now = 1_765_200_000_000L
         val first = reconcileSavedLedger(setOf("album:A"), emptyMap(), emptyMap(), now)
@@ -220,55 +153,6 @@ class LibrarySyncWireTest {
     }
 
     @Test
-    fun equalEpochPlaylistTiesConvergeDeterministically() {
-        assertTrue(shouldApplyRemotePlaylist(0L, 0L, "", 1000L, 0L, "aaa"))
-        assertFalse(shouldApplyRemotePlaylist(2000L, 0L, "bbb", 1000L, 0L, "zzz"))
-        // Integrity: edit beats delete at exact same timestamp.
-        assertTrue(shouldApplyRemotePlaylist(0L, 1000L, "", 1000L, 0L, "aaa"))
-        assertFalse(shouldApplyRemotePlaylist(1000L, 0L, "aaa", 0L, 1000L, ""))
-        // Two deletes at same timestamp: no-op.
-        assertFalse(shouldApplyRemotePlaylist(0L, 1000L, "", 0L, 1000L, ""))
-        // Two edits at same timestamp: higher hash wins; equal hash no-op.
-        assertTrue(shouldApplyRemotePlaylist(1000L, 0L, "0001", 1000L, 0L, "0002"))
-        assertFalse(shouldApplyRemotePlaylist(1000L, 0L, "0002", 1000L, 0L, "0001"))
-        assertFalse(shouldApplyRemotePlaylist(1000L, 0L, "0002", 1000L, 0L, "0002"))
-    }
-
-    @Test
-    fun mergePlaylistTracksPreservesLocalAndStripsRemoteLocal() {
-        val merged =
-            mergePlaylistTracksPreservingLocal(
-                remoteVideoIds = listOf("vid_a", "LOCAL:/remote/evil.mp3", "vid_b"),
-                existingSongIds = listOf("vid_old", "LOCAL:/phone/a.mp3", "LOCAL:/phone/b.mp3"),
-            )
-        assertEquals(listOf("vid_a", "vid_b", "LOCAL:/phone/a.mp3", "LOCAL:/phone/b.mp3"), merged)
-    }
-
-    @Test
-    fun playlistMetaPreservesDescriptionAndDefaultsWhenMissing() {
-        val parser = Json { ignoreUnknownKeys = true }
-        val legacy = parser.decodeFromString(
-            LibraryPlaylistMeta.serializer(),
-            """{"local_id":7,"updated_at_ms":1000,"deleted_at_ms":0,"hash":"abcd"}""",
-        )
-        assertEquals("", legacy.description)
-
-        val withDesc =
-            LibraryPlaylistMeta(
-                localId = 7L,
-                updatedAtMs = 2000L,
-                deletedAtMs = 0L,
-                hash = libraryPlaylistHash("Road trip", "Weekend drive", listOf("vid_1")),
-                description = "Weekend drive",
-            )
-        val encoded = parser.encodeToString(LibraryPlaylistMeta.serializer(), withDesc)
-        val decoded = parser.decodeFromString(LibraryPlaylistMeta.serializer(), encoded)
-        assertEquals("Weekend drive", decoded.description)
-        assertEquals(withDesc.hash, decoded.hash)
-        assertTrue(decoded.hash != libraryPlaylistHash("Road trip", "", listOf("vid_1")))
-    }
-
-    @Test
     fun deviceSyncIsDisjointFromGoogleAccountItemsAndSpecialPlaylists() {
         assertFalse(isSyncablePlaylistId("LM"))
         assertFalse(isSyncablePlaylistId("VLLM"))
@@ -305,26 +189,12 @@ class LibrarySyncWireTest {
         fun signed(bound: Long): Long = ((nextLong() ushr 1) % (bound * 2L + 1L)) - bound
     }
 
-    private data class SimPlaylistState(
-        val alive: Boolean,
-        val updatedAtMs: Long,
-        val deletedAtMs: Long,
-        val title: String,
-        val description: String,
-        val shareableIds: List<String>,
-        val localTracks: List<String>,
-    ) {
-        val hash: String
-            get() = if (alive) libraryPlaylistHash(title, description, shareableIds) else ""
-    }
-
     private class SimPeer(
         val id: String,
         var online: Boolean = false,
         val presentKeys: MutableSet<String> = mutableSetOf(),
         var items: Map<String, Long> = emptyMap(),
         var removed: Map<String, Long> = emptyMap(),
-        val playlists: MutableMap<String, SimPlaylistState> = mutableMapOf(),
     ) {
         fun reconcile(now: Long) {
             val res = reconcileSavedLedger(presentKeys, items, removed, now)
@@ -357,41 +227,6 @@ class LibrarySyncWireTest {
             items = outcome.items
             removed = outcome.removed
             return outcome.changed
-        }
-
-        fun receivePlaylist(
-            syncId: String,
-            remote: SimPlaylistState,
-        ): Boolean {
-            val local = playlists[syncId]
-            val apply =
-                shouldApplyRemotePlaylist(
-                    localUpdatedMs = local?.updatedAtMs ?: 0L,
-                    localDeletedMs = local?.deletedAtMs ?: 0L,
-                    localHash = local?.hash.orEmpty(),
-                    remoteUpdatedMs = remote.updatedAtMs,
-                    remoteDeletedMs = remote.deletedAtMs,
-                    remoteHash = remote.hash,
-                )
-            if (!apply) return false
-            playlists[syncId] =
-                if (remote.deletedAtMs > remote.updatedAtMs) {
-                    SimPlaylistState(false, remote.updatedAtMs, remote.deletedAtMs, "", "", emptyList(), emptyList())
-                } else {
-                    val merged = mergePlaylistTracksPreservingLocal(remote.shareableIds, local?.localTracks.orEmpty())
-                    val shareable = merged.filterNot { it.startsWith("LOCAL:") }
-                    val locals = merged.filter { it.startsWith("LOCAL:") }
-                    SimPlaylistState(
-                        alive = true,
-                        updatedAtMs = remote.updatedAtMs,
-                        deletedAtMs = 0L,
-                        title = remote.title,
-                        description = remote.description,
-                        shareableIds = shareable,
-                        localTracks = locals,
-                    )
-                }
-            return true
         }
     }
 
@@ -498,9 +333,6 @@ class LibrarySyncWireTest {
         val rng = XorShift64(0x2026_1231_0001L)
         var logicalNow = 1_765_200_000_000L
         val itemQueue = mutableListOf<Triple<SimPeer, SimPeer, JsonObject>>()
-        val plQueue = mutableListOf<Triple<SimPeer, SimPeer, Pair<String, SimPlaylistState>>>()
-        val deletedPlaylists = mutableSetOf<String>()
-        val localOwners = mutableMapOf<Pair<String, String>, String>()
 
         fun broadcastItems(from: SimPeer, excludeId: String? = null) {
             if (!from.online) return
@@ -510,38 +342,16 @@ class LibrarySyncWireTest {
             }
         }
 
-        fun broadcastPlaylist(from: SimPeer, sid: String, excludeId: String? = null) {
-            if (!from.online) return
-            val state = from.playlists[sid] ?: return
-            peers.filter { it.online && it.id != from.id && it.id != excludeId }.forEach { to ->
-                plQueue += Triple(from, to, sid to state)
-            }
-        }
-
         fun drainRandom(maxSteps: Int, dupPct: Int) {
             var steps = 0
-            while (itemQueue.isNotEmpty() || plQueue.isNotEmpty()) {
+            while (itemQueue.isNotEmpty()) {
                 assertTrue(steps < maxSteps, "chaos sync did not terminate after $steps steps")
                 steps++
-                if (itemQueue.isNotEmpty() && (plQueue.isEmpty() || rng.nextInt(2) == 0)) {
-                    val (from, to, msg) = itemQueue.removeAt(rng.nextInt(itemQueue.size))
-                    if (from.online && to.online) {
+                val (from, to, msg) = itemQueue.removeAt(rng.nextInt(itemQueue.size))
+                if (from.online && to.online) {
+                    if (to.receiveItemMsg(msg)) broadcastItems(to, from.id)
+                    if (rng.nextInt(100) < dupPct) {
                         if (to.receiveItemMsg(msg)) broadcastItems(to, from.id)
-                        if (rng.nextInt(100) < dupPct) {
-                            if (to.receiveItemMsg(msg)) broadcastItems(to, from.id)
-                        }
-                    }
-                } else {
-                    val (from, to, entry) = plQueue.removeAt(rng.nextInt(plQueue.size))
-                    if (from.online && to.online) {
-                        if (to.receivePlaylist(entry.first, entry.second)) {
-                            broadcastPlaylist(to, entry.first, from.id)
-                        }
-                        if (rng.nextInt(100) < dupPct) {
-                            if (to.receivePlaylist(entry.first, entry.second)) {
-                                broadcastPlaylist(to, entry.first, from.id)
-                            }
-                        }
                     }
                 }
             }
@@ -556,81 +366,26 @@ class LibrarySyncWireTest {
                 peers.filter { it.online && it.id != toggle.id }.forEach { other ->
                     toggle.buildItemMsgs().forEach { itemQueue += Triple(toggle, other, it) }
                     other.buildItemMsgs().forEach { itemQueue += Triple(other, toggle, it) }
-                    toggle.playlists.forEach { (sid, st) -> plQueue += Triple(toggle, other, sid to st) }
-                    other.playlists.forEach { (sid, st) -> plQueue += Triple(other, toggle, sid to st) }
                 }
             } else if (!nowOnline) {
                 toggle.online = false
                 itemQueue.removeAll { it.first.id == toggle.id || it.second.id == toggle.id }
-                plQueue.removeAll { it.first.id == toggle.id || it.second.id == toggle.id }
             }
 
             val actor = peers[rng.nextInt(peers.size)]
             val skewedNow = logicalNow + rng.signed(60_000L)
-            when (rng.nextInt(5)) {
-                0, 1 -> {
-                    val slot = rng.nextInt(12)
-                    val (kind, rawId) =
-                        when (slot % 4) {
-                            0 -> "album" to "MPREb_C$slot"
-                            1 -> "artist" to "UC_C$slot"
-                            2 -> "playlist" to "VLPL_C$slot"
-                            else -> "playlist" to "PL_C$slot"
-                        }
-                    val key = libraryItemKey(kind, rawId)
-                    if (rng.nextInt(2) == 0) actor.presentKeys += key else actor.presentKeys -= key
-                    actor.reconcile(skewedNow)
-                    broadcastItems(actor)
+            val slot = rng.nextInt(12)
+            val (kind, rawId) =
+                when (slot % 4) {
+                    0 -> "album" to "MPREb_C$slot"
+                    1 -> "artist" to "UC_C$slot"
+                    2 -> "playlist" to "VLPL_C$slot"
+                    else -> "playlist" to "PL_C$slot"
                 }
-                2 -> {
-                    val sid = "pl-${rng.nextInt(6)}"
-                    val prev = actor.playlists[sid]
-                    val nextTs = maxOf(skewedNow, (prev?.let { maxOf(it.updatedAtMs, it.deletedAtMs) } ?: 0L) + 1L)
-                    val localTrack = localOwners[actor.id to sid] ?: "LOCAL:/${actor.id}/$sid.mp3"
-                    localOwners[actor.id to sid] = localTrack
-                    actor.playlists[sid] =
-                        SimPlaylistState(
-                            alive = true,
-                            updatedAtMs = nextTs,
-                            deletedAtMs = 0L,
-                            title = "Mix $round",
-                            description = "Desc ${actor.id} $round",
-                            shareableIds = listOf("vid_a_${round % 4}", "vid_b_${round % 3}"),
-                            localTracks = listOf(localTrack),
-                        )
-                    broadcastPlaylist(actor, sid)
-                }
-                3 -> {
-                    val sid = actor.playlists.keys.elementAtOrNull(rng.nextInt(maxOf(1, actor.playlists.size)))
-                    if (sid != null) {
-                        val prev = actor.playlists[sid]!!
-                        if (prev.alive) {
-                            val nextTs = maxOf(skewedNow, maxOf(prev.updatedAtMs, prev.deletedAtMs) + 1L)
-                            actor.playlists[sid] =
-                                prev.copy(
-                                    title = "Edited $round",
-                                    shareableIds = (prev.shareableIds + "vid_e_$round").distinct(),
-                                    updatedAtMs = nextTs,
-                                    deletedAtMs = 0L,
-                                )
-                            broadcastPlaylist(actor, sid)
-                        }
-                    }
-                }
-                else -> {
-                    val sid = actor.playlists.keys.elementAtOrNull(rng.nextInt(maxOf(1, actor.playlists.size)))
-                    if (sid != null) {
-                        val prev = actor.playlists[sid]!!
-                        if (prev.alive) {
-                            val nextTs = maxOf(skewedNow, maxOf(prev.updatedAtMs, prev.deletedAtMs) + 1L)
-                            actor.playlists[sid] = SimPlaylistState(false, prev.updatedAtMs, nextTs, "", "", emptyList(), emptyList())
-                            deletedPlaylists += sid
-                            localOwners.remove(actor.id to sid)
-                            broadcastPlaylist(actor, sid)
-                        }
-                    }
-                }
-            }
+            val key = libraryItemKey(kind, rawId)
+            if (rng.nextInt(2) == 0) actor.presentKeys += key else actor.presentKeys -= key
+            actor.reconcile(skewedNow)
+            broadcastItems(actor)
             drainRandom(maxSteps = 4000, dupPct = 25)
         }
 
@@ -639,7 +394,6 @@ class LibrarySyncWireTest {
         peers.forEach { a ->
             peers.filter { it.id != a.id }.forEach { b ->
                 a.buildItemMsgs().forEach { itemQueue += Triple(a, b, it) }
-                a.playlists.forEach { (sid, st) -> plQueue += Triple(a, b, sid to st) }
             }
         }
         drainRandom(maxSteps = 10_000, dupPct = 20)
@@ -650,28 +404,6 @@ class LibrarySyncWireTest {
             assertEquals(ref.presentKeys, p.presentKeys, "presentKeys mismatch on ${p.id}")
             assertEquals(ref.items, p.items, "items mismatch on ${p.id}")
             assertEquals(ref.removed, p.removed, "removed mismatch on ${p.id}")
-            assertEquals(ref.playlists.keys, p.playlists.keys, "playlist keys mismatch on ${p.id}")
-            for ((sid, refPl) in ref.playlists) {
-                val pPl = p.playlists[sid]!!
-                assertEquals(refPl.alive, pPl.alive, "alive mismatch for $sid on ${p.id}")
-                assertEquals(refPl.updatedAtMs, pPl.updatedAtMs, "updated mismatch for $sid on ${p.id}")
-                assertEquals(refPl.deletedAtMs, pPl.deletedAtMs, "deleted mismatch for $sid on ${p.id}")
-                assertEquals(refPl.title, pPl.title, "title mismatch for $sid on ${p.id}")
-                assertEquals(refPl.description, pPl.description, "desc mismatch for $sid on ${p.id}")
-                assertEquals(refPl.shareableIds, pPl.shareableIds, "tracks mismatch for $sid on ${p.id}")
-                // No foreign LOCAL: track may ever leak across peers.
-                pPl.localTracks.forEach { localId ->
-                    assertTrue(
-                        localId.startsWith("LOCAL:/${p.id}/"),
-                        "peer ${p.id} leaked foreign local track $localId in $sid",
-                    )
-                }
-                if (pPl.alive && sid !in deletedPlaylists) {
-                    localOwners[p.id to sid]?.let { expected ->
-                        assertTrue(expected in pPl.localTracks, "peer ${p.id} lost $expected in $sid")
-                    }
-                }
-            }
         }
     }
 
@@ -712,7 +444,6 @@ class LibrarySyncWireTest {
                 prevItems = ledgerItems,
                 prevRemoved = ledgerRemoved,
             )
-        // Filtered by googleOwnedPresent -> neither Room nor unsynced modified.
         sharedAdd.itemsToAdd.forEach { item ->
             val key = libraryItemKey(item.kind, item.id)
             if (key !in googleOwned) unsynced += key
@@ -761,15 +492,5 @@ class LibrarySyncWireTest {
         roomLiked += "album:PROMOTED"
         unsynced -= "album:PROMOTED"
         assertFalse(shouldModifyRoomOnRemoteRemove("album:PROMOTED", loggedIn, unsynced))
-    }
-
-    @Test
-    fun crossPlatformPlaylistHashMatchesDesktopVectors() {
-        assertEquals("374d72a1bc0b1153", libraryPlaylistHash("Road trip", "", listOf("vid_1", "vid_2")))
-        assertEquals("db83dbf8e97e759a", libraryPlaylistHash("Road trip", "Weekend drive", listOf("vid_1", "vid_2")))
-        assertEquals(
-            "008a065130ea9b70",
-            libraryPlaylistHash("Café Mix 🎵", "Música & chill — 2026", listOf("dQw4w9WgXcQ", "abc-123_XYZ")),
-        )
     }
 }
